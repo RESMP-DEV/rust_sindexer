@@ -60,7 +60,7 @@ $HOME/mimo-rl-observer $HOME/modelctl
 $HOME/azure-workflows $HOME/resmp-reprocessor
 $HOME/kimi $HOME/lapis
 $HOME/ccr-rust
-$HOME/rust_sindexer $HOME/AlphaHENG
+$HOME/rust_sindexer
 $HOME/ZCode $HOME/codex
 "
 FRESH_WARN_DAYS=7
@@ -160,8 +160,10 @@ if nc -z -w 2 127.0.0.1 19530 2>/dev/null; then
 	if [ -n "$mstate" ] && [ "$mstate" != "-" ]; then
 		j_container="\"state\":\"tunnel-up\",\"pid\":$mstate"
 	else
+		# The local container is a retired cold backup; the gold path is the
+		# managed endpoint reported by the milvus check above. Informational
+		# only: a down backup tunnel must not degrade a working search path.
 		j_container="\"state\":\"tunnel-down\""
-		warn
 	fi
 else
 	j_milvus='"ok":false,"detail":"port 19530 closed"'
