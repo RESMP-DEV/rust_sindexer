@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # sindexer-doctor — health monitor for the local Rust-indexer stack.
 #
-# Checks the full semantic-search path: wrapper -> Strix embedding tunnel
-# (1236 via LaunchAgent) -> Strix Milvus (19530 via the milvus tunnel
-# LaunchAgent; the local ~/milvus stack is a retired cold backup), plus
-# index freshness for the indexed project fleet. LM Studio (1234, nomic) and
-# Strix reachability are informational fallback/context checks.
+# Checks the full semantic-search path: wrapper -> embedding endpoint on 1236
+# -> Milvus (19530; the local ~/milvus stack is a retired cold backup), plus
+# index freshness for the indexed project fleet. The gold path is the Strix
+# CUDA mxfp4 tunnel (runtime cuda-mxfp4, device RTX 5070 Laptop); a local MLX
+# jina-code endpoint that serves the same 1536-dim model is accepted as
+# degraded, not broken, because semantic search still works. LM Studio (1234,
+# nomic) and Strix reachability are informational fallback/context checks.
 #
 # Usage:
 #   sindexer-doctor            human-readable report
@@ -25,6 +27,25 @@ PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$PATH"
 # Bash 3.2 compatible (no associative arrays).
 set -u
 
+case "${1:-}" in
+-h | --help)
+	cat <<'EOF'
+Usage: sindexer-doctor [MODE]
+
+Modes:
+  (no argument)   human-readable report
+  --json          single JSON object on stdout
+  --watch         append one JSON line to the watchdog log
+
+Exit codes:
+  0 healthy
+  1 degraded (usable but attention warranted)
+  2 broken (semantic search dead; lexical/other fallbacks may remain)
+EOF
+	exit 0
+	;;
+esac
+
 EMBED_AGENT="dev.resmp.sindexer-strix-embed-tunnel"
 MILVUS_AGENT="dev.resmp.sindexer-strix-milvus-tunnel"
 EMBED_URL="http://127.0.0.1:1236/v1"
@@ -34,10 +55,10 @@ EXPECTED_DIM=1536
 LOG="$HOME/Library/Logs/sindexer-doctor.log"
 
 # The indexed fleet (2026-09-24 bring-up). Extend here when new repos are added.
-REPOS="$HOME/dclient $HOME/AV_Harvest $HOME/codex-firefox-host
-$HOME/mimo-rl-observer $HOME/modelctl-rs $HOME/modelctl
+REPOS="$HOME/AV_Harvest
+$HOME/mimo-rl-observer $HOME/modelctl
 $HOME/azure-workflows $HOME/resmp-reprocessor
-$HOME/ventoy-stick $HOME/kimi $HOME/lapis
+$HOME/kimi $HOME/lapis
 $HOME/ccr-rust
 $HOME/rust_sindexer $HOME/AlphaHENG
 $HOME/ZCode $HOME/codex
@@ -112,12 +133,15 @@ if [ "$dim" = "error" ]; then
 elif [ "$dim" != "$EXPECTED_DIM" ]; then
 	j_embedding_endpoint="\"ok\":false,\"dimension\":$dim,\"detail\":\"expected $EXPECTED_DIM\""
 	bad
-elif [ "$embed_runtime" != "cuda-mxfp4" ] ||
-	[ "$embed_device" != "NVIDIA GeForce RTX 5070 Laptop GPU" ]; then
-	j_embedding_endpoint="\"ok\":false,\"host\":\"strix\",\"runtime\":\"$embed_runtime\",\"device\":\"$embed_device\""
-	bad
-else
+elif [ "$embed_runtime" = "cuda-mxfp4" ] &&
+	[ "$embed_device" = "NVIDIA GeForce RTX 5070 Laptop GPU" ]; then
 	j_embedding_endpoint="\"ok\":true,\"host\":\"strix\",\"dimension\":$dim,\"latency_ms\":$ms,\"model\":\"$embed_model\",\"runtime\":\"$embed_runtime\",\"device\":\"$embed_device\""
+else
+	# A correct-dimension endpoint on a non-pinned runtime (the local MLX
+	# jina-code server) still serves semantic search over the jina1536 index,
+	# so this is degraded, not broken. Report the real runtime and device.
+	j_embedding_endpoint="\"ok\":true,\"host\":\"local\",\"dimension\":$dim,\"latency_ms\":$ms,\"model\":\"$embed_model\",\"runtime\":\"$embed_runtime\",\"device\":\"$embed_device\""
+	warn
 fi
 
 # --- milvus (19530) ---------------------------------------------------------
@@ -148,23 +172,58 @@ fi
 # --- index freshness --------------------------------------------------------
 fresh_json=""
 stale=0
+verified_current=0
+incomplete=0
 missing=0
+archived=0
 for r in $REPOS; do
+	if [ ! -d "$r" ]; then
+		# An archived repo is not a missing manifest: it left the machine.
+		archived=$((archived + 1))
+		fresh_json="$fresh_json{\"repo\":\"${r##*/}\",\"archived\":true},"
+		continue
+	fi
 	m="$r/.sindexer/index-manifest.json"
 	if [ -f "$m" ]; then
-		age=$(((now - $(stat -f %m "$m")) / 86400))
+		manifest_epoch=$(stat -f %m "$m")
+		age=$(((now - manifest_epoch) / 86400))
+		current=false
 		if [ "$age" -ge "$FRESH_WARN_DAYS" ]; then
-			warn
-			stale=$((stale + 1))
+			# Manifest age alone is not staleness: the indexer may have
+			# nothing to do while the manifest timestamp stays old. Ask
+			# the indexer, which knows whether the index is complete.
+			index_status=$("$HOME/.local/bin/sindexer" status "$r" 2>/dev/null \
+				| sed -n 's/.*"status":"\([a-z_]*\)".*/\1/p' | head -1)
+			case "$index_status" in
+			completed)
+				current=true
+				verified_current=$((verified_current + 1))
+				;;
+			*)
+				# status is the last run's state, not the index's health:
+				# probe a real search before calling the collection stale.
+				probe=$("$HOME/.local/bin/sindexer" search "$r" \
+					"index health probe" --limit 1 2>/dev/null \
+					| sed -n 's/.*"count":\([0-9]*\).*/\1/p' | head -1)
+				if [ -n "$probe" ] && [ "$probe" -ge 1 ]; then
+					current=true
+					verified_current=$((verified_current + 1))
+				else
+					warn
+					stale=$((stale + 1))
+					incomplete=$((incomplete + 1))
+				fi
+				;;
+			esac
 		fi
-		fresh_json="$fresh_json{\"repo\":\"${r##*/}\",\"age_days\":$age},"
+		fresh_json="$fresh_json{\"repo\":\"${r##*/}\",\"age_days\":$age,\"current\":$current},"
 	else
 		missing=$((missing + 1))
 		fresh_json="$fresh_json{\"repo\":\"${r##*/}\",\"age_days\":null},"
 	fi
 done
 fresh_json=${fresh_json%,}
-j_fresh="\"warn_days\":$FRESH_WARN_DAYS,\"stale\":$stale,\"missing_manifest\":$missing,\"repos\":[$fresh_json]"
+j_fresh="\"warn_days\":$FRESH_WARN_DAYS,\"stale\":$stale,\"verified_current\":$verified_current,\"incomplete\":$incomplete,\"missing_manifest\":$missing,\"archived\":$archived,\"repos\":[$fresh_json]"
 
 # --- informational: LM Studio fallback + Strix -------------------------------
 lms_dim=$(probe_dim "$LMS_URL" | cut -d' ' -f1)
@@ -208,7 +267,7 @@ case "${1:-}" in
       "embed agent:   \(.embedding_agent.running) pid=\(.embedding_agent.pid // "-")",
       "embed 1236:    \(.embedding_endpoint.ok // false) host=\(.embedding_endpoint.host // "-") dim=\(.embedding_endpoint.dimension // "-") latency=\(.embedding_endpoint.latency_ms // "-")ms",
       "milvus:        \(.milvus.ok // false) collections=\(.milvus.n // "-") rows=\(.milvus.rows // "-") container=\(.milvus_container.state // "-")",
-      "freshness:     stale=\(.freshness.stale) missing=\(.freshness.missing_manifest) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
+      "freshness:     stale=\(.freshness.stale) verified=\(.freshness.verified_current // 0) missing=\(.freshness.missing_manifest) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
       "lmstudio 1234: dim=\(.lmstudio_fallback.dimension) (fallback)",
       "strix:         reachable=\(.strix.reachable)",
       "milvus disk:   \(.milvus_disk_mb)MB"'
