@@ -61,7 +61,7 @@ $HOME/azure-workflows $HOME/resmp-reprocessor
 $HOME/kimi $HOME/lapis
 $HOME/ccr-rust
 $HOME/rust_sindexer
-$HOME/ZCode $HOME/codex
+$HOME/codex
 "
 FRESH_WARN_DAYS=7
 
