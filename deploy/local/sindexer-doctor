@@ -57,7 +57,7 @@ LOG="$HOME/Library/Logs/sindexer-doctor.log"
 # The indexed fleet (2026-09-24 bring-up). Extend here when new repos are added.
 REPOS="$HOME/AV_Harvest
 $HOME/mimo-rl-observer $HOME/modelctl
-$HOME/azure-workflows $HOME/resmp-reprocessor
+$HOME/azure-workflows
 $HOME/kimi $HOME/lapis
 $HOME/ccr-rust
 $HOME/rust_sindexer
