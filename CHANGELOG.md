@@ -81,6 +81,10 @@ All notable changes to `rust_sindexer` will be documented in this file.
 
 ### Fixed
 
+- `sindexer-doctor -h`/`--help` now prints usage and exits 0 without touching
+  the stack, so a health probe can assert liveness without asserting that a
+  normally degraded stack is healthy. Removed the nonexistent `~/modelctl-rs`
+  entry from the fleet list; it only incremented the `missing` counter.
 - Markdown and other non-AST chunks now derive their ID from chunk content and
   position instead of a positional counter, so editing a document creates a new
   chunk ID that targeted deletes can remove instead of reusing the old primary

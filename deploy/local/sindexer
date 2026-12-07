@@ -9,20 +9,36 @@
 env_file="$HOME/.context/.env"
 bin="$HOME/rust_sindexer/target/release/sindexer"
 if [ -r "$env_file" ]; then
-  saved=$(mktemp)
-  trap 'rm -f "$saved"' EXIT
-  for k in EMBEDDING_URL OPENAI_BASE_URL EMBEDDING_MODEL EMBEDDING_API_KEY \
-           OPENAI_API_KEY EMBEDDING_QUERY_PREFIX EMBEDDING_PASSAGE_PREFIX \
-           EMBEDDING_DIMENSION EMBEDDING_BATCH_SIZE MILVUS_URL MILVUS_ADDRESS \
-           MILVUS_TOKEN SINDEXER_COLLECTION_IDENTITY SINDEXER_COLLECTION_ROOT; do
+  _keys=(EMBEDDING_URL OPENAI_BASE_URL EMBEDDING_MODEL EMBEDDING_API_KEY
+         OPENAI_API_KEY EMBEDDING_QUERY_PREFIX EMBEDDING_PASSAGE_PREFIX
+         EMBEDDING_DIMENSION EMBEDDING_BATCH_SIZE MILVUS_URL MILVUS_ADDRESS
+         MILVUS_TOKEN SINDEXER_COLLECTION_IDENTITY SINDEXER_COLLECTION_ROOT)
+  for k in "${_keys[@]}"; do
     if [ -n "${!k+x}" ]; then
-      printf '%s=%q\n' "$k" "${!k}" >> "$saved"
+      eval "__sindexer_set_${k}=1"
+      eval "__sindexer_val_${k}=\"\${$k}\""
     fi
   done
   set -a
   . "$env_file"
   set +a
-  . "$saved"
-  rm -f "$saved"
+  for k in "${_keys[@]}"; do
+    _flag="__sindexer_set_${k}"
+    if [ -n "${!_flag+x}" ]; then
+      _val="__sindexer_val_${k}"
+      export "$k=${!_val}"
+      unset "__sindexer_set_${k}" "__sindexer_val_${k}"
+    fi
+  done
+  unset _keys _flag _val k
+fi
+# Prevent local Apple Silicon MLX from being flooded with 32 concurrent HTTP
+# batches when the Strix GPU tunnel is offline and caller did not pin concurrency.
+if [ -z "${INDEXING_CONCURRENCY+x}" ]; then
+  case "${EMBEDDING_URL:-${OPENAI_BASE_URL:-}}" in
+    http://127.0.0.1:1236*|http://localhost:1236*)
+      export INDEXING_CONCURRENCY=2
+      ;;
+  esac
 fi
 exec "$bin" "$@"
