@@ -1,10 +1,13 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # sindexer-doctor — health monitor for the local Rust-indexer stack.
 #
-# Checks the full semantic-search path: wrapper -> embedding server (1235,
-# Jina MLX via LaunchAgent) -> Milvus (19530, ~/milvus docker-compose), plus
-# index freshness for the indexed project fleet. LM Studio (1234, nomic) and
-# B550 reachability are informational fallback/context checks.
+# Checks the full semantic-search path: wrapper -> embedding endpoint on 1236
+# -> Milvus (19530; the local ~/milvus stack is a retired cold backup), plus
+# index freshness for the indexed project fleet. The gold path is the Strix
+# CUDA mxfp4 tunnel (runtime cuda-mxfp4, device RTX 5070 Laptop); a local MLX
+# jina-code endpoint that serves the same 1536-dim model is accepted as
+# degraded, not broken, because semantic search still works. LM Studio (1234,
+# nomic) and Strix reachability are informational fallback/context checks.
 #
 # Usage:
 #   sindexer-doctor            human-readable report
@@ -24,152 +27,335 @@ PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$PATH"
 # Bash 3.2 compatible (no associative arrays).
 set -u
 
-JINA_AGENT="dev.resmp.jina-code-mlx"
-JINA_URL="http://127.0.0.1:1235/v1"
+case "${1:-}" in
+-h | --help)
+	cat <<'EOF'
+Usage: sindexer-doctor [MODE]
+
+Modes:
+  (no argument)   human-readable report
+  --json          single JSON object on stdout
+  --watch         append one JSON line to the watchdog log
+
+Exit codes:
+  0 healthy
+  1 degraded (usable but attention warranted)
+  2 broken (semantic search dead; lexical/other fallbacks may remain)
+EOF
+	exit 0
+	;;
+esac
+
+EMBED_AGENT="dev.resmp.sindexer-strix-embed-tunnel"
+MILVUS_AGENT="dev.resmp.sindexer-strix-milvus-tunnel"
+EMBED_URL="http://127.0.0.1:1236/v1"
+EMBED_HEALTH_URL="http://127.0.0.1:1236/health"
 LMS_URL="http://127.0.0.1:1234/v1"
 EXPECTED_DIM=1536
 LOG="$HOME/Library/Logs/sindexer-doctor.log"
 
-# The indexed fleet (2026-09-24 bring-up). Extend here when new repos are added.
-REPOS="$HOME/dclient $HOME/AV_Harvest $HOME/codex-firefox-host
-$HOME/mimo-rl-observer $HOME/modelctl-rs $HOME/modelctl
-$HOME/azure-workflows $HOME/resmp-reprocessor
-$HOME/ventoy-stick $HOME/kimi $HOME/lapis
-$HOME/ccr-rust
-$HOME/AlphaHENG/contrib/rust_sindexer $HOME/AlphaHENG
-$HOME/ZCode $HOME/codex
-"
+# The indexed fleet (2026-09-24 bring-up, extended 2026-12-07 with active
+# local-first memory and project roots). Extend here when new repos are added.
+REPOS=(
+	"$HOME/.local/share/memory-sync"
+	"$HOME/Strata"
+	"$HOME/fp4-agent-dominance"
+	"$HOME/rdma-flash"
+	"$HOME/loc-infra"
+	"$HOME/toolbelt"
+	"$HOME/Archives/projects/AlphaHENG"
+	"$HOME/AV_Harvest"
+	"$HOME/mimo-rl-observer"
+	"$HOME/modelctl"
+	"$HOME/azure-workflows"
+	"$HOME/kimi"
+	"$HOME/lapis"
+	"$HOME/ccr-rust"
+	"$HOME/rust_sindexer"
+	"$HOME/codex"
+)
 FRESH_WARN_DAYS=7
 
 now=$(date +%s)
 STATUS=0
 
-bad()  { [ "$STATUS" -lt 2 ] && STATUS=2 || true; }
-warn() { [ "$STATUS" -lt 1 ] && STATUS=1 || true; return 0; }
+bad() { [ "$STATUS" -lt 2 ] && STATUS=2 || true; }
+warn() {
+	[ "$STATUS" -lt 1 ] && STATUS=1 || true
+	return 0
+}
 
 probe_dim() { # $1=url  -> "dim ms" or "error"
-  local r t tmp
-  tmp=$(mktemp /tmp/sdx-dr.XXXXXX) || { echo "error"; return; }
-  t=$(curl -s -o "$tmp" -w '%{time_total}' --max-time 10 \
-      -H 'Content-Type: application/json' -d '{"input":["sindexer doctor probe"]}' \
-      "$1/embeddings" 2>/dev/null) || { rm -f "$tmp"; echo "error"; return; }
-  r=$(jq -r '.data[0].embedding | length' "$tmp" 2>/dev/null)
-  if [ -n "$r" ] && [ "$r" != "null" ]; then
-    echo "$r $(awk -v s="$t" 'BEGIN{printf "%.0f", s*1000}')"
-  else
-    echo "error"
-  fi
-  rm -f "$tmp"
+	local r t tmp
+	tmp=$(mktemp /tmp/sdx-dr.XXXXXX) || {
+		echo "error"
+		return
+	}
+	t=$(curl -s -o "$tmp" -w '%{time_total}' --max-time 10 \
+		-H 'Content-Type: application/json' -d '{"input":["sindexer doctor probe"]}' \
+		"$1/embeddings" 2>/dev/null) || {
+		rm -f "$tmp"
+		echo "error"
+		return
+	}
+	r=$(jq -r '.data[0].embedding | length' "$tmp" 2>/dev/null)
+	if [ -n "$r" ] && [ "$r" != "null" ]; then
+		echo "$r $(awk -v s="$t" 'BEGIN{printf "%.0f", s*1000}')"
+	else
+		echo "error"
+	fi
+	rm -f "$tmp"
 }
 
 # --- wrapper ---------------------------------------------------------------
 if [ -x "$HOME/.local/bin/sindexer" ]; then
-  j_wrapper='"ok":true'
+	j_wrapper='"ok":true'
 else
-  j_wrapper='"ok":false,"detail":"~/.local/bin/sindexer missing or not executable"'
-  bad
+	j_wrapper='"ok":false,"detail":"~/.local/bin/sindexer missing or not executable"'
+	bad
 fi
 
-# --- embedding server (1235) ----------------------------------------------
-agent_state=$(launchctl list 2>/dev/null | awk -v a="$JINA_AGENT" '$3==a {print $1}')
+#
+# The endpoint probes are authoritative: a live SSH listener without the pinned
+# Strix CUDA model is not the embedding service.
+# --- embedding tunnel (1236 -> Strix CUDA service) -------------------------
+agent_state=$(launchctl list 2>/dev/null | awk -v a="$EMBED_AGENT" '$3==a {print $1}')
 if [ "$agent_state" != "" ] && [ "$agent_state" != "-" ]; then
-  if [[ "$agent_state" =~ ^[0-9]+$ ]]; then
-    j_agent='"running":true,"pid":'"$agent_state"
-  else
-    j_agent='"running":false,"last_exit":'"$agent_state"
-    warn
-  fi
+	if [[ "$agent_state" =~ ^[0-9]+$ ]]; then
+		j_embedding_agent='"running":true,"pid":'"$agent_state"
+	else
+		j_embedding_agent='"running":false,"last_exit":'"$agent_state"
+		warn
+	fi
 else
-  j_agent='"running":false'
-  warn
+	j_embedding_agent='"running":false'
+	warn
 fi
-dim_ms=$(probe_dim "$JINA_URL")
-dim=${dim_ms%% *}; ms=${dim_ms##* }
+dim_ms=$(probe_dim "$EMBED_URL")
+dim=${dim_ms%% *}
+ms=${dim_ms##* }
+embed_health=$(curl -fsS --max-time 5 "$EMBED_HEALTH_URL" 2>/dev/null || true)
+embed_model=$(printf '%s' "$embed_health" | jq -r '.model // ""' 2>/dev/null)
+embed_runtime=$(printf '%s' "$embed_health" | jq -r '.runtime // ""' 2>/dev/null)
+embed_device=$(printf '%s' "$embed_health" | jq -r '.device // ""' 2>/dev/null)
 if [ "$dim" = "error" ]; then
-  j_embed='"ok":false,"detail":"no response on 1235"'
-  bad
+	j_embedding_endpoint=$(jq -nc '{ok:false,detail:"no response on 1236"}')
+	bad
+elif ! [[ "$dim" =~ ^[0-9]+$ ]]; then
+	j_embedding_endpoint=$(jq -nc --arg detail "unexpected probe result: $dim" '{ok:false,detail:$detail}')
+	bad
 elif [ "$dim" != "$EXPECTED_DIM" ]; then
-  j_embed="\"ok\":false,\"dimension\":$dim,\"detail\":\"expected $EXPECTED_DIM\""
-  bad
+	j_embedding_endpoint=$(jq -nc --argjson dim "$dim" --arg detail "expected $EXPECTED_DIM" '{ok:false,dimension:$dim,detail:$detail}')
+	bad
 else
-  j_embed="\"ok\":true,\"dimension\":$dim,\"latency_ms\":$ms"
+	[[ "$ms" =~ ^[0-9]+$ ]] || ms=0
+	if [ "$embed_runtime" = "cuda-mxfp4" ] &&
+		[ "$embed_device" = "NVIDIA GeForce RTX 5070 Laptop GPU" ]; then
+		j_embedding_endpoint=$(jq -nc \
+			--arg host "strix" \
+			--argjson dim "$dim" \
+			--argjson ms "$ms" \
+			--arg model "$embed_model" \
+			--arg runtime "$embed_runtime" \
+			--arg device "$embed_device" \
+			'{ok:true,host:$host,dimension:$dim,latency_ms:$ms,model:$model,runtime:$runtime,device:$device}')
+	else
+		# A correct-dimension endpoint on a non-pinned runtime (the local MLX
+		# jina-code server) still serves semantic search over the jina1536 index,
+		# so this is degraded, not broken. Report the real runtime and device.
+		j_embedding_endpoint=$(jq -nc \
+			--arg host "local" \
+			--argjson dim "$dim" \
+			--argjson ms "$ms" \
+			--arg model "$embed_model" \
+			--arg runtime "$embed_runtime" \
+			--arg device "$embed_device" \
+			'{ok:true,host:$host,dimension:$dim,latency_ms:$ms,model:$model,runtime:$runtime,device:$device}')
+		warn
+	fi
 fi
 
 # --- milvus (19530) ---------------------------------------------------------
+live_cols=""
+have_live_cols=0
 if nc -z -w 2 127.0.0.1 19530 2>/dev/null; then
-  cols=$(timeout 15 "$HOME/.local/bin/sindexer" collections 2>/dev/null \
-    | jq -c '{n: (.collections|length), rows: ([.collections[].row_count] | add // 0)}' 2>/dev/null)
-  cols=${cols#\{}; cols=${cols%\}}
-  if [ -n "$cols" ]; then
-    j_milvus='"ok":true,'"${cols%,}"
-  else
-    j_milvus='"ok":true,"port":true,"detail":"collections query failed"'
-    warn
-  fi
-  dstate=$(docker inspect --format '{{.State.Health.Status}}' milvus-standalone 2>/dev/null)
-  j_container="\"state\":\"${dstate:-unknown}\""
-  if [ "$dstate" != "healthy" ]; then warn; fi
+	cols_raw=$(timeout 15 "$HOME/.local/bin/sindexer" collections 2>/dev/null || true)
+	cols=$(printf '%s' "$cols_raw" |
+		jq -c '{n: (.collections|length), rows: ([.collections[].row_count] | add // 0)}' 2>/dev/null || true)
+	cols=${cols#\{}
+	cols=${cols%\}}
+	if [ -n "$cols" ]; then
+		j_milvus='"ok":true,'"${cols%,}"
+		live_cols=$(printf '%s' "$cols_raw" | jq -r '.collections[].name' 2>/dev/null || true)
+		have_live_cols=1
+	else
+		j_milvus='"ok":true,"port":true,"detail":"collections query failed"'
+		warn
+	fi
+	mstate=$(launchctl list 2>/dev/null | awk -v a="$MILVUS_AGENT" '$3==a {print $1}')
+	if [[ "$mstate" =~ ^[0-9]+$ ]]; then
+		j_container=$(jq -nc --argjson pid "$mstate" '{state:"tunnel-up",pid:$pid}')
+	else
+		# The local container is a retired cold backup; the gold path is the
+		# managed endpoint reported by the milvus check above. Informational
+		# only: a down backup tunnel must not degrade a working search path.
+		j_container=$(jq -nc '{state:"tunnel-down"}')
+	fi
 else
-  j_milvus='"ok":false,"detail":"port 19530 closed"'
-  j_container='"state":"down"'
-  bad
+	j_milvus='"ok":false,"detail":"port 19530 closed"'
+	j_container=$(jq -nc '{state:"down"}')
+	bad
 fi
 
 # --- index freshness --------------------------------------------------------
-fresh_json=""; stale=0; missing=0
-for r in $REPOS; do
-  m="$r/.sindexer/index-manifest.json"
-  if [ -f "$m" ]; then
-    age=$(( (now - $(stat -f %m "$m")) / 86400 ))
-    if [ "$age" -ge "$FRESH_WARN_DAYS" ]; then warn; stale=$((stale+1)); fi
-    fresh_json="$fresh_json{\"repo\":\"${r##*/}\",\"age_days\":$age},"
-  else
-    missing=$((missing+1))
-    fresh_json="$fresh_json{\"repo\":\"${r##*/}\",\"age_days\":null},"
-  fi
+fresh_lines=""
+stale=0
+verified_current=0
+incomplete=0
+missing=0
+missing_collection=0
+archived=0
+for r in ${REPOS[@]+"${REPOS[@]}"}; do
+	if [ ! -d "$r" ]; then
+		# An archived repo is not a missing manifest: it left the machine.
+		archived=$((archived + 1))
+		entry=$(jq -nc --arg repo "${r##*/}" '{repo:$repo,archived:true}')
+		fresh_lines="${fresh_lines}${entry}"$'\n'
+		continue
+	fi
+	m="$r/.sindexer/index-manifest.json"
+	if [ -f "$m" ]; then
+		manifest_epoch=$(stat -f %m "$m" 2>/dev/null || echo "$now")
+		[[ "$manifest_epoch" =~ ^[0-9]+$ ]] || manifest_epoch=$now
+		age=$(((now - manifest_epoch) / 86400))
+		col_name=$(jq -r '.collection_name // ""' "$m" 2>/dev/null || true)
+		in_milvus=true
+		if [ "$have_live_cols" -eq 1 ] && [ -n "$col_name" ]; then
+			if ! printf '%s\n' "$live_cols" | grep -Fxq "$col_name"; then
+				in_milvus=false
+			fi
+		fi
+		current=false
+		if [ "$in_milvus" = "false" ]; then
+			# Local manifest claims an index, but Milvus does not have the
+			# collection (e.g. after a Milvus/etcd rebuild). Never report healthy.
+			warn
+			missing_collection=$((missing_collection + 1))
+		elif [ "$age" -ge "$FRESH_WARN_DAYS" ]; then
+			# Manifest age alone is not staleness: the indexer may have
+			# nothing to do while the manifest timestamp stays old. Ask
+			# the indexer, which knows whether the index is complete.
+			index_status=$(timeout 15 "$HOME/.local/bin/sindexer" status "$r" 2>/dev/null \
+				| sed -n 's/.*"status":"\([a-z_]*\)".*/\1/p' | head -1)
+			case "$index_status" in
+			completed)
+				current=true
+				verified_current=$((verified_current + 1))
+				;;
+			missing_collection)
+				# Indexer reports the backing collection is absent in Milvus.
+				# Never fall through to lexical-fallback search probe.
+				in_milvus=false
+				warn
+				missing_collection=$((missing_collection + 1))
+				;;
+			*)
+				# status is the last run's state, not the index's health:
+				# probe a real search before calling the collection stale.
+				probe=$(timeout 15 "$HOME/.local/bin/sindexer" search "$r" \
+					"index health probe" --limit 1 2>/dev/null \
+					| sed -n 's/.*"count":\([0-9]*\).*/\1/p' | head -1)
+				if [ -n "$probe" ] && [ "$probe" -ge 1 ]; then
+					current=true
+					verified_current=$((verified_current + 1))
+				else
+					warn
+					stale=$((stale + 1))
+					incomplete=$((incomplete + 1))
+				fi
+				;;
+			esac
+		else
+			current=true
+			verified_current=$((verified_current + 1))
+		fi
+		entry=$(jq -nc \
+			--arg repo "${r##*/}" \
+			--arg path "$r" \
+			--arg collection "$col_name" \
+			--argjson in_milvus "$in_milvus" \
+			--argjson age_days "$age" \
+			--argjson current "$current" \
+			'{repo:$repo,path:$path,collection:$collection,in_milvus:$in_milvus,age_days:$age_days,current:$current}')
+		fresh_lines="${fresh_lines}${entry}"$'\n'
+	else
+		missing=$((missing + 1))
+		entry=$(jq -nc \
+			--arg repo "${r##*/}" \
+			--arg path "$r" \
+			'{repo:$repo,path:$path,in_milvus:false,age_days:null}')
+		fresh_lines="${fresh_lines}${entry}"$'\n'
+	fi
 done
-fresh_json=${fresh_json%,}
-j_fresh="\"warn_days\":$FRESH_WARN_DAYS,\"stale\":$stale,\"missing_manifest\":$missing,\"repos\":[$fresh_json]"
+fresh_json=$(printf '%s' "$fresh_lines" | jq -s -c '.')
+j_fresh=$(jq -nc \
+	--argjson warn_days "$FRESH_WARN_DAYS" \
+	--argjson stale "$stale" \
+	--argjson verified_current "$verified_current" \
+	--argjson incomplete "$incomplete" \
+	--argjson missing_manifest "$missing" \
+	--argjson missing_collection "$missing_collection" \
+	--argjson archived "$archived" \
+	--argjson repos "$fresh_json" \
+	'{warn_days:$warn_days,stale:$stale,verified_current:$verified_current,incomplete:$incomplete,missing_manifest:$missing_manifest,missing_collection:$missing_collection,archived:$archived,repos:$repos}')
 
-# --- informational: LM Studio fallback + B550 -------------------------------
+# --- informational: LM Studio fallback + Strix -------------------------------
 lms_dim=$(probe_dim "$LMS_URL" | cut -d' ' -f1)
-if [[ "$lms_dim" =~ ^[0-9]+$ ]]; then lms_ok=true; else lms_ok=false; lms_dim=null; fi
+if [[ "$lms_dim" =~ ^[0-9]+$ ]]; then lms_ok=true; else
+	lms_ok=false
+	lms_dim=null
+fi
 j_lms="\"dimension\":$lms_dim,\"ok\":$lms_ok"
-if nc -z -w 2 192.168.1.171 22 2>/dev/null; then j_b550='"reachable":true'; else j_b550='"reachable":false'; fi
+if ssh -o BatchMode=yes -o ConnectTimeout=3 strix-zt true >/dev/null 2>&1; then
+	j_strix='"reachable":true'
+else
+	j_strix='"reachable":false'
+fi
 j_disk=$(du -sm "$HOME/milvus/volumes" 2>/dev/null | awk '{print $1}')
 [ -n "$j_disk" ] || j_disk=0
 
 # --- emit -------------------------------------------------------------------
 case "$STATUS" in
-  0) status_word="healthy" ;;
-  1) status_word="degraded" ;;
-  *) status_word="broken" ;;
+0) status_word="healthy" ;;
+1) status_word="degraded" ;;
+*) status_word="broken" ;;
 esac
 
 json() {
-  printf '{"ts":%s,"status":"%s","wrapper":{%s},"jina_agent":{%s},"jina_endpoint":{%s},"milvus":{%s},"milvus_container":{%s},"freshness":{%s},"lmstudio_fallback":{%s},"b550":{%s},"milvus_disk_mb":%s}\n' \
-    "$now" "$status_word" "$j_wrapper" "$j_agent" "$j_embed" "$j_milvus" "$j_container" "$j_fresh" "$j_lms" "$j_b550" "$j_disk"
+	printf '{"ts":%s,"status":"%s","wrapper":{%s},"embedding_agent":{%s},"embedding_endpoint":%s,"milvus":{%s},"milvus_container":%s,"freshness":%s,"lmstudio_fallback":{%s},"strix":{%s},"milvus_disk_mb":%s}\n' \
+		"$now" "$status_word" "$j_wrapper" "$j_embedding_agent" "$j_embedding_endpoint" "$j_milvus" "$j_container" "$j_fresh" "$j_lms" "$j_strix" "$j_disk"
 }
 
 case "${1:-}" in
-  --json)
-    json
-    ;;
-  --watch)
-    json >> "$LOG"
-    tail -n 2000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
-    ;;
-  *)
-    json | jq -r '
+--json)
+	json
+	;;
+--watch)
+	json >>"$LOG"
+	tail -n 2000 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	;;
+*)
+	json | jq -r '
       "status:        \(.status)",
       "wrapper:       \(.wrapper.ok // false)",
-      "jina agent:    \(.jina_agent.running) pid=\(.jina_agent.pid // "-")",
-      "jina 1235:     \(.jina_endpoint.ok // false) dim=\(.jina_endpoint.dimension // "-") latency=\(.jina_endpoint.latency_ms // "-")ms",
+      "embed agent:   \(.embedding_agent.running) pid=\(.embedding_agent.pid // "-")",
+      "embed 1236:    \(.embedding_endpoint.ok // false) host=\(.embedding_endpoint.host // "-") dim=\(.embedding_endpoint.dimension // "-") latency=\(.embedding_endpoint.latency_ms // "-")ms",
       "milvus:        \(.milvus.ok // false) collections=\(.milvus.n // "-") rows=\(.milvus.rows // "-") container=\(.milvus_container.state // "-")",
-      "freshness:     stale=\(.freshness.stale) missing=\(.freshness.missing_manifest) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
+      "freshness:     stale=\(.freshness.stale) verified=\(.freshness.verified_current // 0) missing_manifest=\(.freshness.missing_manifest) missing_collection=\(.freshness.missing_collection // 0) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
+      (if (.freshness.missing_collection // 0) > 0 then "missing_cols:  \([.freshness.repos[] | select(.in_milvus == false and .age_days != null) | .repo] | join(", "))" else empty end),
       "lmstudio 1234: dim=\(.lmstudio_fallback.dimension) (fallback)",
-      "b550:          reachable=\(.b550.reachable) (tunnel dormant)",
+      "strix:         reachable=\(.strix.reachable)",
       "milvus disk:   \(.milvus_disk_mb)MB"'
-    ;;
+	;;
 esac
 exit $STATUS

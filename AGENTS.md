@@ -21,7 +21,7 @@ ordered; verify each before moving on.
 
    ```bash
    git clone git@github.com:RESMP-DEV/rust_sindexer.git \
-     ~/AlphaHENG/contrib/rust_sindexer
+     ~/rust_sindexer
    ```
 
    A different path works but orphans existing collections for this repo;
@@ -41,7 +41,6 @@ ordered; verify each before moving on.
 
    ```bash
    cargo build --release
-   sudo ln -sf "$PWD/target/release/sindexer" /usr/local/bin/sindexer
    ```
 
 3. **Provision `~/.context/.env`** (never committed; the repo holds no
@@ -75,12 +74,12 @@ ordered; verify each before moving on.
    `com.local.sindexer-doctor` LaunchAgent (one `--watch` line every 30
    minutes to `~/Library/Logs/sindexer-doctor.log`). The wrapper sources
    `~/.context/.env` with caller-env-wins semantics and execs
-   `/usr/local/bin/sindexer`.
+   `$HOME/rust_sindexer/target/release/sindexer`.
 
 5. **MCP clients (optional).** With no arguments the binary speaks
    newline-delimited JSON-RPC on stdio. Point clients at the **wrapper**
    (`~/.local/bin/sindexer`), not the raw binary: the wrapper is the only
-   place `~/.context/.env` enters, so exec-ing `/usr/local/bin/sindexer`
+   place `~/.context/.env` enters, so exec-ing the release binary directly
    directly silently runs lexical-only at the 384-dim local default. JSON
    configs cannot expand `~`, so write the absolute path for your user:
 
@@ -100,10 +99,10 @@ ordered; verify each before moving on.
    sindexer-doctor --json         # exit 0 = healthy; ~60s cycle is normal
    ```
 
-**GPU host role:** `deploy/b550/` is the Linux compute-machine variant —
-local CUDA Jina embeddings (3090 Ti selection), remote Milvus reached over a
-loopback-only SSH tunnel. Start there, not here, when provisioning the
-second tier.
+**GPU host role:** `deploy/strix/` is the Linux compute-machine variant —
+one pinned CUDA Jina embedding service on the Strix RTX 5070, reached over a
+loopback-only SSH tunnel through `strix-zt`. Milvus and authoritative source
+state stay local. Start there, not here, when repairing the second tier.
 
 ## Agent operating contract
 
@@ -206,7 +205,7 @@ changed files only and refuses full-rebuild fallback; `force: true` on
 - `src/usage.rs` — usage telemetry (JSONL log + `usage` verb)
 - `src/vectordb/local.rs`, `src/vectordb/client.rs` — vector stores
 - `deploy/local/` — PATH wrapper, doctor, watchdog LaunchAgent
-- `deploy/b550/` — Linux GPU-host deployment kit
+- `deploy/strix/` — Strix RTX 5070 GPU-host deployment kit
 
 ## MCP Tools
 
