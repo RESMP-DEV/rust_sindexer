@@ -26,7 +26,7 @@ use crate::mcp::hybrid::{fuse_hybrid_hits, HybridFusionOptions, HybridHit};
 use crate::mcp::indexer;
 use crate::mcp::state::{create_shared_state, SharedState};
 use crate::overview;
-use crate::types::IndexStatus;
+use crate::types::{IndexState, IndexStatus};
 use crate::usage::{self, HitMetrics, IndexLog, SearchLog};
 use crate::vectordb::collection_name_from_path;
 
@@ -431,13 +431,36 @@ async fn cmd_overview(path: &Path, depth: usize, token_budget: usize, human: boo
     Ok(0)
 }
 
-/// `status` verb: index status with live-rows reconciliation, as JSON.
-async fn cmd_status(path: &Path) -> Result<i32> {
-    let state = shared_state();
+/// Build the JSON payload emitted by `sindexer status`.
+///
+/// Leaves `.sindexer/index-status.json` untouched. When the vector store
+/// confirms the backing collection is absent (`Some(false)`), adds
+/// `"collection_exists": false` and overrides a `completed` status to
+/// `"missing_collection"` (with `"collection": collection`). When the probe
+/// errors (`None`), preserves the local status without `"collection_exists"`.
+fn status_response_json(
+    status: &IndexStatus,
+    collection: &str,
+    collection_exists: Option<bool>,
+) -> Result<serde_json::Value> {
+    let mut payload = serde_json::to_value(status)?;
+    if let Some(exists) = collection_exists {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("collection_exists".to_string(), json!(exists));
+            if !exists && status.status == IndexState::Completed {
+                obj.insert("status".to_string(), json!("missing_collection"));
+                obj.insert("collection".to_string(), json!(collection));
+            }
+        }
+    }
+    Ok(payload)
+}
+
+async fn resolve_status_json(state: &SharedState, path: &Path) -> Result<serde_json::Value> {
     let mut status = state.get_status(path);
+    let collection = collection_name_from_path(path);
     if indexer::should_request_live_rows(&status) {
-        let requested_from_idle = status.status == crate::types::IndexState::Idle;
-        let collection = collection_name_from_path(path);
+        let requested_from_idle = status.status == IndexState::Idle;
         if let Ok(stats) = state.vector_store.collection_stats(&collection).await {
             let live_rows = indexer::checked_live_row_count(stats.row_count);
             status = state.get_status(path);
@@ -446,17 +469,25 @@ async fn cmd_status(path: &Path) -> Result<i32> {
                 && (status.vectors_inserted < live_rows
                     || status.embeddings_generated < live_rows
                     || status.total_chunks < live_rows
-                    || status.status == crate::types::IndexState::Idle)
+                    || status.status == IndexState::Idle)
             {
                 status.vectors_inserted = status.vectors_inserted.max(live_rows);
                 status.embeddings_generated = status.embeddings_generated.max(live_rows);
                 status.total_chunks = status.total_chunks.max(live_rows);
-                status.status = crate::types::IndexState::Completed;
+                status.status = IndexState::Completed;
                 state.set_status(path.to_path_buf(), status.clone());
             }
         }
     }
-    println!("{}", serde_json::to_string(&status)?);
+    let collection_exists = state.vector_store.has_collection(&collection).await.ok();
+    status_response_json(&status, &collection, collection_exists)
+}
+
+/// `status` verb: index status with live-rows reconciliation and collection existence check, as JSON.
+async fn cmd_status(path: &Path) -> Result<i32> {
+    let state = shared_state();
+    let payload = resolve_status_json(&state, path).await?;
+    println!("{}", serde_json::to_string(&payload)?);
     Ok(0)
 }
 
@@ -927,5 +958,177 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn completed_status() -> crate::types::IndexStatus {
+        crate::types::IndexStatus {
+            total_files: 12,
+            processed_files: 12,
+            total_chunks: 48,
+            embeddings_generated: 48,
+            vectors_inserted: 48,
+            status: crate::types::IndexState::Completed,
+        }
+    }
+
+    #[test]
+    fn status_response_json_marks_present_collection() {
+        let status = completed_status();
+        let payload = super::status_response_json(&status, "code_chunks_test", Some(true)).unwrap();
+        assert_eq!(payload["status"], "completed");
+        assert_eq!(payload["collection_exists"], true);
+        assert!(payload.get("collection").is_none());
+        assert_eq!(payload["vectors_inserted"], 48);
+    }
+
+    #[test]
+    fn status_response_json_overrides_completed_when_collection_missing() {
+        let status = completed_status();
+        let payload =
+            super::status_response_json(&status, "code_chunks_test", Some(false)).unwrap();
+        assert_eq!(payload["status"], "missing_collection");
+        assert_eq!(payload["collection_exists"], false);
+        assert_eq!(payload["collection"], "code_chunks_test");
+        assert_eq!(payload["vectors_inserted"], 48);
+    }
+
+    #[test]
+    fn status_response_json_preserves_non_completed_when_collection_missing() {
+        let status = crate::types::IndexStatus {
+            status: crate::types::IndexState::Idle,
+            ..crate::types::IndexStatus::default()
+        };
+        let payload =
+            super::status_response_json(&status, "code_chunks_test", Some(false)).unwrap();
+        assert_eq!(payload["status"], "idle");
+        assert_eq!(payload["collection_exists"], false);
+        assert!(payload.get("collection").is_none());
+    }
+
+    #[test]
+    fn status_response_json_preserves_status_when_probe_errors() {
+        let status = completed_status();
+        let payload = super::status_response_json(&status, "code_chunks_test", None).unwrap();
+        assert_eq!(payload["status"], "completed");
+        assert!(payload.get("collection_exists").is_none());
+        assert!(payload.get("collection").is_none());
+    }
+
+    async fn spawn_one_shot_milvus_has_server(
+        has_collection: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::json!({
+            "code": 0,
+            "data": { "has": has_collection }
+        })
+        .to_string();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn resolve_status_json_detects_missing_collection_without_mutating_disk() {
+        let (base_url, handle) = spawn_one_shot_milvus_has_server(false).await;
+        let repo_dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            milvus_url: base_url.clone(),
+            ..crate::config::Config::default()
+        };
+        let state = crate::mcp::state::create_shared_state_with_components(
+            config,
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &base_url, None,
+            )),
+        );
+        let completed = completed_status();
+        state
+            .manifest_store
+            .write_status(repo_dir.path(), &completed)
+            .unwrap();
+
+        let payload = super::resolve_status_json(&state, repo_dir.path())
+            .await
+            .unwrap();
+        let _ = handle.await;
+
+        assert_eq!(payload["status"], "missing_collection");
+        assert_eq!(payload["collection_exists"], false);
+        assert_eq!(
+            payload["collection"],
+            crate::vectordb::collection_name_from_path(repo_dir.path())
+        );
+
+        let disk_status = state
+            .manifest_store
+            .load_status(repo_dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(disk_status.status, crate::types::IndexState::Completed);
+        assert_eq!(disk_status.vectors_inserted, 48);
+    }
+
+    #[tokio::test]
+    async fn resolve_status_json_handles_present_collection_and_unreachable_probe() {
+        let (base_url, handle) = spawn_one_shot_milvus_has_server(true).await;
+        let repo_dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            milvus_url: base_url.clone(),
+            ..crate::config::Config::default()
+        };
+        let state = crate::mcp::state::create_shared_state_with_components(
+            config,
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &base_url, None,
+            )),
+        );
+        state
+            .manifest_store
+            .write_status(repo_dir.path(), &completed_status())
+            .unwrap();
+
+        let present_payload = super::resolve_status_json(&state, repo_dir.path())
+            .await
+            .unwrap();
+        let _ = handle.await;
+        assert_eq!(present_payload["status"], "completed");
+        assert_eq!(present_payload["collection_exists"], true);
+        assert!(present_payload.get("collection").is_none());
+
+        // Bind then drop a listener so the port refuses connections (probe error -> None).
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+        let offline_state = crate::mcp::state::create_shared_state_with_components(
+            crate::config::Config {
+                milvus_url: dead_url.clone(),
+                ..crate::config::Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &dead_url, None,
+            )),
+        );
+        let offline_payload = super::resolve_status_json(&offline_state, repo_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(offline_payload["status"], "completed");
+        assert!(offline_payload.get("collection_exists").is_none());
+        assert!(offline_payload.get("collection").is_none());
     }
 }
