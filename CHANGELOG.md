@@ -9,8 +9,10 @@ All notable changes to `rust_sindexer` will be documented in this file.
 - `sindexer-doctor --repo DIR`: answers for one repository, in the fleet or
   not, and exits 0 only when its index is completed and its collection exists.
 - `~/.config/sindexer/expected-repos`: more expected repositories, one
-  absolute path per line, beside the doctor's REPOS list, which now also
-  names the repositories agents build and search in.
+  absolute path per line.
+- The expected fleet is every owned checkout in the agent grounding tree
+  (`RESMP-DEV/<repo>` under `own-org`), deduplicated with the doctor's REPOS
+  list, so a repository cannot be invisible because no list names it.
 - `deploy/local/tests/sindexer-doctor-fleet.sh`: runs the real doctor against
   a fake HOME and fails before this change.
 

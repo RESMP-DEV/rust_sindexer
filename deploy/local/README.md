@@ -70,8 +70,10 @@ after editing it.
   the top: launchd's default PATH lacks `timeout` (coreutils) and Homebrew
   tools, which otherwise silently degrades the endpoint and collections
   checks into false "degraded" ticks.
-- The doctor's REPOS list is the monitored fleet; extend it there when new
-  repos are indexed. More expected repositories can be declared on one
+- The expected fleet is every owned checkout in the agent grounding tree
+  (`RESMP-DEV/<repo>` under `own-org`), so a repository is not invisible
+  because no list names it. The doctor's REPOS list only names roots that
+  are not owned checkouts. More expected repositories can be declared on one
   machine in `~/.config/sindexer/expected-repos`, one absolute path per line.
 - An expected repository with no index is a failure: the doctor reports it
   under `unindexed` with its repair (`sindexer index` or `sindexer update`)

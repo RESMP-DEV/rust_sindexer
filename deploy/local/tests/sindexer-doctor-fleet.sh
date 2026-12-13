@@ -124,6 +124,27 @@ out=$(doctor "$H" --json); code=$?
 [ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "0" ] || fail "an indexed fleet reports an unindexed repository"
 [ "$(printf '%s' "$out" | jq -r '.freshness.verified_current')" = "1" ] || fail "an indexed fleet does not verify its repository"
 
+# --- the grounding tree is the authority for owned checkouts -----------------
+# A checkout listed under own-org with a RESMP-DEV remote is expected to be
+# indexed even when no list names it. A non-owned entry is not.
+H="$STUBS/home-tree"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/vendored"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+{
+	printf '# Agent grounding tree\n\n### own-org\n\n'
+	printf -- '- bare — %s/repos/bare — https://github.com/RESMP-DEV/bare.git\n' "$H"
+	printf -- '- indexed — %s/repos/indexed — git@github.com:RESMP-DEV/indexed.git\n' "$H"
+	printf '\n### upstream\n\n'
+	printf -- '- vendored — %s/repos/vendored — https://github.com/someone/vendored.git\n' "$H"
+} >"$H/agent-grounding/grounding/tree.md"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "a tree-listed repository without an index exited $code, expected 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "1" ] || fail "the tree-listed unindexed repository is not the only one counted"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repair')" = "sindexer index $H/repos/bare" ] || fail "the tree-listed repair is not the index command"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "indexed")] | length')" = "1" ] || fail "a tree-listed indexed repository is not checked exactly once"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "vendored")] | length')" = "0" ] || fail "a non-owned tree entry was added to the fleet"
+
 if [ "$failures" -eq 0 ]; then
 	echo "sindexer-doctor fleet tests: pass"
 else
