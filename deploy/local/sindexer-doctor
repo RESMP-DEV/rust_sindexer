@@ -13,12 +13,24 @@
 #   sindexer-doctor            human-readable report
 #   sindexer-doctor --json     single JSON object on stdout
 #   sindexer-doctor --watch    append one JSON line to the watchdog log
+#   sindexer-doctor --repo DIR answer for one repository, in the fleet or not
+#
+# A repository that is expected and has no index is a failure, not a gap to
+# build around: the doctor reports it under "unindexed" with its repair and
+# exits non-zero. "No search results" from a repository with no collection is
+# not evidence that nothing exists there.
+#
+# The expected fleet is every owned checkout in the agent grounding tree
+# (RESMP-DEV/<repo> under own-org), plus the roots named below that are not
+# owned checkouts. A hand-kept list drifted once and hid a finished trainer.
 
 # LaunchAgent/cron contexts start with PATH=/usr/bin:/bin, where brew's
 # coreutils `timeout` and OrbStack's `docker` do not exist; without this
 # the collections check silently fails and every tick logs a false
-# "degraded". Keep the /bin/bash pin: system bash always resolves.
-PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$PATH"
+# "degraded". Keep the /bin/bash pin: system bash always resolves. Tests keep
+# their stub directories authoritative through the prepend variable; unset
+# in production, this line behaves exactly as before.
+PATH="${SINDEXER_DOCTOR_PATH_PREPEND:+$SINDEXER_DOCTOR_PATH_PREPEND:}/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$PATH"
 
 #                              (used by LaunchAgent com.local.sindexer-doctor)
 #
@@ -36,6 +48,7 @@ Modes:
   (no argument)   human-readable report
   --json          single JSON object on stdout
   --watch         append one JSON line to the watchdog log
+  --repo DIR      one repository: exit 0 only if its index is completed
 
 Exit codes:
   0 healthy
@@ -73,13 +86,95 @@ REPOS=(
 	"$HOME/ccr-rust"
 	"$HOME/rust_sindexer"
 	"$HOME/codex"
+	# 2026-12-13: repositories where agents build and search. An unlisted
+	# repository is invisible here, which hid a finished LFM-3 retrieval
+	# trainer for a month.
+	"$HOME/AI-Proof-Algo"
+	"$HOME/Archives/projects/tune-env"
+	"$HOME/Archives/projects/lfm25-embedding-trainer"
+	"$HOME/agent-grounding"
+	"$HOME/arbiter"
 )
+# The grounding tree is the authority for which owned checkouts exist: the
+# entries under its own-org heading whose remote is RESMP-DEV/<repo>. The tree
+# is hand-maintained markdown, so a line that does not parse to an absolute
+# path is counted in tree_unparsed and degrades the doctor instead of making
+# that checkout invisible again.
+TREE="$HOME/agent-grounding/grounding/tree.md"
+tree_unparsed=0
+if [ -f "$TREE" ]; then
+	section=""
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'### '*) section="${line#"### "}" ;;
+		'## '*) section="" ;;
+		'- '*'RESMP-DEV/'*)
+			if [ "$section" != "own-org" ]; then
+				continue
+			fi
+			owned=${line#* — }
+			owned=${owned%% — *}
+			case "$owned" in
+			/*) REPOS+=("$owned") ;;
+			*) tree_unparsed=$((tree_unparsed + 1)) ;;
+			esac
+			;;
+		esac
+	done <"$TREE"
+fi
+# More expected repositories may be declared on this machine, one absolute
+# path per line, so adopting a repository needs no change here. Surrounding
+# whitespace, a trailing CR and a leading ~ are normalized; a line that is
+# still not absolute is refused on stderr, and a declared path that does not
+# exist is reported below rather than counted as archived.
+declared_repos=()
+if [ -f "$HOME/.config/sindexer/expected-repos" ]; then
+	while IFS= read -r line || [ -n "$line" ]; do
+		line="${line%$'\r'}"
+		line="${line#"${line%%[![:space:]]*}"}"
+		line="${line%"${line##*[![:space:]]}"}"
+		case "$line" in
+		''|'#'*) continue ;;
+		esac
+		# shellcheck disable=SC2088  # a comparison with the literal two-character prefix, not an expansion
+		if [ "${line:0:2}" = "~/" ]; then
+			line="$HOME/${line:2}"
+		fi
+		case "$line" in
+		/*) ;;
+		*)
+			printf 'sindexer-doctor: expected-repos ignores a non-absolute path: %s\n' "$line" >&2
+			continue
+			;;
+		esac
+		REPOS+=("$line")
+		declared_repos+=("$line")
+	done <"$HOME/.config/sindexer/expected-repos"
+fi
+is_declared() { # $1 = path
+	local candidate
+	for candidate in ${declared_repos[@]+"${declared_repos[@]}"}; do
+		[ "$candidate" = "$1" ] && return 0
+	done
+	return 1
+}
+# One entry per path: the tree and the list above can name the same checkout.
+unique_repos=()
+for r in ${REPOS[@]+"${REPOS[@]}"}; do
+	seen=0
+	for u in ${unique_repos[@]+"${unique_repos[@]}"}; do
+		[ "$u" = "$r" ] && seen=1
+	done
+	[ "$seen" -eq 0 ] && unique_repos+=("$r")
+done
+REPOS=(${unique_repos[@]+"${unique_repos[@]}"})
 FRESH_WARN_DAYS=7
 
 now=$(date +%s)
 STATUS=0
 
 bad() { [ "$STATUS" -lt 2 ] && STATUS=2 || true; }
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 warn() {
 	[ "$STATUS" -lt 1 ] && STATUS=1 || true
 	return 0
@@ -106,6 +201,71 @@ probe_dim() { # $1=url  -> "dim ms" or "error"
 	fi
 	rm -f "$tmp"
 }
+
+# --- one repository, on demand ---------------------------------------------
+# An agent about to build in a repository asks this first. Exit 0 only when
+# that repository's index is completed and its collection is known to exist.
+# An answer the doctor cannot read is reported as unknown, never as "no
+# index": recommending sindexer index on a live or completed repository would
+# destroy work, so each state gets its own repair.
+if [ "${1:-}" = "--repo" ]; then
+	target="${2:-}"
+	while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
+		target="${target%/}"
+	done
+	if [ -z "$target" ] || [ ! -d "$target" ]; then
+		jq -nc '{ok:false,detail:"--repo needs an existing directory"}'
+		exit 2
+	fi
+	wrapper="$HOME/.local/bin/sindexer"
+	repo_name="${target##*/}"
+	[ -n "$repo_name" ] || repo_name="$target"
+	repo_unknown() { # $1 = repair, $2 = detail
+		jq -nc --arg repo "$repo_name" --arg path "$target" \
+			--arg repair "$1" --arg detail "$2" \
+			'{ok:false,repo:$repo,path:$path,collection_exists:null,status:"unknown",repair:$repair,detail:$detail}'
+		exit 2
+	}
+	if [ ! -x "$wrapper" ]; then
+		repo_unknown "restore the sindexer wrapper at $wrapper" "the sindexer wrapper is missing or not executable, so this repository's index state is unknown"
+	fi
+	state=$(timeout 20 "$wrapper" status "$target" 2>/dev/null)
+	status_rc=$?
+	if [ -z "$state" ] || ! printf '%s' "$state" | jq -e 'type == "object"' >/dev/null 2>&1; then
+		if [ "$status_rc" -eq 124 ]; then
+			repo_unknown "run: $wrapper status $(shell_quote "$target")" "sindexer status timed out after 20 s; an index run may be in progress, and this is not evidence that the repository has no index"
+		fi
+		repo_unknown "run: $wrapper status $(shell_quote "$target")" "sindexer status did not answer (exit $status_rc), so this repository's index state is unknown"
+	fi
+	repo_status=$(printf '%s' "$state" | jq -r '.status // "unknown"' 2>/dev/null)
+	[ -n "$repo_status" ] || repo_status=unknown
+	has_key=$(printf '%s' "$state" | jq -r 'has("collection_exists")' 2>/dev/null)
+	has_collection=$(printf '%s' "$state" | jq -r '.collection_exists // false' 2>/dev/null)
+	if [ "$repo_status" = "completed" ] && [ "$has_key" = "true" ] && [ "$has_collection" = "true" ]; then
+		jq -nc --arg repo "$repo_name" --arg path "$target" \
+			'{ok:true,repo:$repo,path:$path,collection_exists:true,status:"completed"}'
+		exit 0
+	fi
+	# The key is absent when the vector-store probe fails. Keep it null: the
+	# doctor does not know, and a completed repository is not reindexed.
+	if [ "$has_key" = "true" ]; then
+		collection_json="$has_collection"
+	else
+		collection_json=null
+	fi
+	case "$repo_status" in
+	indexing) repair="wait: an index run is in progress for this repository" ;;
+	missing_collection) repair="sindexer update $(shell_quote "$target")" ;;
+	*) repair="sindexer index $(shell_quote "$target")" ;;
+	esac
+	if [ "$repo_status" = "completed" ] && [ "$has_key" != "true" ]; then
+		repair="sindexer-doctor: the collection probe did not answer; do not reindex a completed repository"
+	fi
+	jq -nc --arg repo "$repo_name" --arg path "$target" \
+		--arg status "$repo_status" --argjson collection "$collection_json" --arg repair "$repair" \
+		'{ok:false,repo:$repo,path:$path,collection_exists:$collection,status:$status,repair:$repair,detail:"no usable index was confirmed: a search over this repository returns nothing, which is not evidence that nothing exists in it"}'
+	exit 2
+fi
 
 # --- wrapper ---------------------------------------------------------------
 if [ -x "$HOME/.local/bin/sindexer" ]; then
@@ -215,8 +375,23 @@ incomplete=0
 missing=0
 missing_collection=0
 archived=0
+unindexed_lines=""
 for r in ${REPOS[@]+"${REPOS[@]}"}; do
 	if [ ! -d "$r" ]; then
+		if is_declared "$r"; then
+			# Declared on this machine but absent: the declaration is wrong
+			# or the checkout moved. Either way it must not vanish silently.
+			warn
+			missing=$((missing + 1))
+			entry=$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+				'{repo:$repo,path:$path,in_milvus:false,age_days:null,repair:"remove or fix the line in ~/.config/sindexer/expected-repos"}')
+			fresh_lines="${fresh_lines}${entry}"$'\n'
+			unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+				--arg reason "declared in expected-repos but not on disk" \
+				--arg repair "fix or remove its line in ~/.config/sindexer/expected-repos" \
+				'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
+			continue
+		fi
 		# An archived repo is not a missing manifest: it left the machine.
 		archived=$((archived + 1))
 		entry=$(jq -nc --arg repo "${r##*/}" '{repo:$repo,archived:true}')
@@ -241,6 +416,10 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 			# collection (e.g. after a Milvus/etcd rebuild). Never report healthy.
 			warn
 			missing_collection=$((missing_collection + 1))
+			unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+				--arg reason "index manifest exists but its collection is absent from Milvus" \
+				--arg repair "sindexer update $(shell_quote "$r")" \
+				'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 		elif [ "$age" -ge "$FRESH_WARN_DAYS" ]; then
 			# Manifest age alone is not staleness: the indexer may have
 			# nothing to do while the manifest timestamp stays old. Ask
@@ -258,6 +437,10 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 				in_milvus=false
 				warn
 				missing_collection=$((missing_collection + 1))
+				unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+					--arg reason "indexer reports the collection absent from Milvus" \
+					--arg repair "sindexer update $(shell_quote "$r")" \
+					'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 				;;
 			*)
 				# status is the last run's state, not the index's health:
@@ -272,6 +455,10 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 					warn
 					stale=$((stale + 1))
 					incomplete=$((incomplete + 1))
+					unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+						--arg reason "index manifest exists but a search probe returns no rows" \
+						--arg repair "sindexer update $(shell_quote "$r")" \
+						'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 				fi
 				;;
 			esac
@@ -289,15 +476,26 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 			'{repo:$repo,path:$path,collection:$collection,in_milvus:$in_milvus,age_days:$age_days,current:$current}')
 		fresh_lines="${fresh_lines}${entry}"$'\n'
 	else
+		# The directory exists and is expected, but has no manifest: it has no
+		# index. That is a repair to run before anyone builds on it.
 		missing=$((missing + 1))
+		warn
 		entry=$(jq -nc \
 			--arg repo "${r##*/}" \
 			--arg path "$r" \
-			'{repo:$repo,path:$path,in_milvus:false,age_days:null}')
+			--arg repair "sindexer index $(shell_quote "$r")" \
+			'{repo:$repo,path:$path,in_milvus:false,age_days:null,repair:$repair}')
 		fresh_lines="${fresh_lines}${entry}"$'\n'
+		unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+			--arg reason "no index manifest" --arg repair "sindexer index $(shell_quote "$r")" \
+			'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 	fi
 done
 fresh_json=$(printf '%s' "$fresh_lines" | jq -s -c '.')
+unindexed_json=$(printf '%s' "$unindexed_lines" | jq -s -c '.')
+if [ "$tree_unparsed" -gt 0 ]; then
+	warn
+fi
 j_fresh=$(jq -nc \
 	--argjson warn_days "$FRESH_WARN_DAYS" \
 	--argjson stale "$stale" \
@@ -307,7 +505,9 @@ j_fresh=$(jq -nc \
 	--argjson missing_collection "$missing_collection" \
 	--argjson archived "$archived" \
 	--argjson repos "$fresh_json" \
-	'{warn_days:$warn_days,stale:$stale,verified_current:$verified_current,incomplete:$incomplete,missing_manifest:$missing_manifest,missing_collection:$missing_collection,archived:$archived,repos:$repos}')
+	--argjson unindexed "$unindexed_json" \
+	--argjson tree_unparsed "$tree_unparsed" \
+	'{warn_days:$warn_days,stale:$stale,verified_current:$verified_current,incomplete:$incomplete,missing_manifest:$missing_manifest,missing_collection:$missing_collection,archived:$archived,tree_unparsed:$tree_unparsed,unindexed:$unindexed,unindexed_count:($unindexed|length),repos:$repos}')
 
 # --- informational: LM Studio fallback + Strix -------------------------------
 lms_dim=$(probe_dim "$LMS_URL" | cut -d' ' -f1)
@@ -352,6 +552,8 @@ case "${1:-}" in
       "embed 1236:    \(.embedding_endpoint.ok // false) host=\(.embedding_endpoint.host // "-") dim=\(.embedding_endpoint.dimension // "-") latency=\(.embedding_endpoint.latency_ms // "-")ms",
       "milvus:        \(.milvus.ok // false) collections=\(.milvus.n // "-") rows=\(.milvus.rows // "-") container=\(.milvus_container.state // "-")",
       "freshness:     stale=\(.freshness.stale) verified=\(.freshness.verified_current // 0) missing_manifest=\(.freshness.missing_manifest) missing_collection=\(.freshness.missing_collection // 0) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
+      (if (.freshness.tree_unparsed // 0) > 0 then "tree:          \(.freshness.tree_unparsed) owned line(s) in the grounding tree did not parse to an absolute path; those checkouts are invisible until the tree is fixed" else empty end),
+      (if (.freshness.unindexed_count // 0) > 0 then "unindexed:     \(.freshness.unindexed_count) expected repository or repositories have no usable index; repair before building on them:", (.freshness.unindexed[] | "  \(.repo): \(.reason) -> \(.repair)") else empty end),
       (if (.freshness.missing_collection // 0) > 0 then "missing_cols:  \([.freshness.repos[] | select(.in_milvus == false and .age_days != null) | .repo] | join(", "))" else empty end),
       "lmstudio 1234: dim=\(.lmstudio_fallback.dimension) (fallback)",
       "strix:         reachable=\(.strix.reachable)",
