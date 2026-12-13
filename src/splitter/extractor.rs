@@ -12,7 +12,7 @@ use crate::types::CodeChunk;
 
 /// Extract code chunks from a parsed AST.
 ///
-/// Recursively walks the AST looking for nodes matching `node_types` and extracts
+/// Walks the AST looking for nodes matching `node_types` and extracts
 /// their source text as chunks. Handles nested structures by avoiding duplicate
 /// extraction of child nodes that are themselves splittable types.
 ///
@@ -47,7 +47,7 @@ pub fn extract_chunks(
         chunks: &mut chunks,
     };
 
-    extract_chunks_recursive(root, &mut ctx, false);
+    extract_chunks_walk(root, &mut ctx, false);
 
     chunks
 }
@@ -61,38 +61,50 @@ struct ExtractionContext<'a> {
     chunks: &'a mut Vec<CodeChunk>,
 }
 
-/// Recursively walk the AST and extract chunks for matching node types.
+/// Walk the AST in pre-order and extract chunks for matching node types.
 ///
 /// The `inside_splittable` flag prevents extracting nested splittable nodes
 /// as separate top-level chunks when they're already part of a parent chunk.
 /// For example, methods inside a class are extracted as part of the class,
 /// not as separate chunks (unless the class is too large and needs splitting).
-fn extract_chunks_recursive(node: Node, ctx: &mut ExtractionContext<'_>, inside_splittable: bool) {
-    let node_type = node.kind();
-    let is_splittable = ctx.node_types.contains(&node_type);
+///
+/// Pending nodes live on the heap, not the call stack. A parse tree is as deep
+/// as its source nests, and a generated header can nest hundreds of thousands
+/// of levels. One stack frame per level overflowed the worker thread's 2 MiB
+/// stack and aborted the whole indexer while indexing a checkout that vendors
+/// FFmpeg.
+fn extract_chunks_walk(root: Node, ctx: &mut ExtractionContext<'_>, root_inside: bool) {
+    let mut pending = vec![(root, root_inside)];
+    while let Some((node, inside_splittable)) = pending.pop() {
+        let is_splittable = ctx.node_types.contains(&node.kind());
 
-    if is_splittable && !inside_splittable {
-        // Extract this node as a chunk
-        if let Some(chunk) = node_to_chunk(
-            node,
-            ctx.source,
-            ctx.file_path,
-            ctx.relative_path,
-            ctx.language,
-        ) {
-            ctx.chunks.push(chunk);
-        }
+        let child_inside = if is_splittable && !inside_splittable {
+            // Extract this node as a chunk.
+            if let Some(chunk) = node_to_chunk(
+                node,
+                ctx.source,
+                ctx.file_path,
+                ctx.relative_path,
+                ctx.language,
+            ) {
+                ctx.chunks.push(chunk);
+            }
+            // Children are inside a splittable node; nested splittable types
+            // are still visited, but not extracted again.
+            true
+        } else {
+            // Not a splittable node, or already inside one.
+            inside_splittable
+        };
 
-        // Continue walking children but mark that we're inside a splittable node
-        // This allows us to still find nested splittable types if needed
-        for child in node.children(&mut node.walk()) {
-            extract_chunks_recursive(child, ctx, true);
-        }
-    } else {
-        // Not a splittable node, or already inside one - continue walking
-        for child in node.children(&mut node.walk()) {
-            extract_chunks_recursive(child, ctx, inside_splittable);
-        }
+        // Children are pushed in reverse so they pop in document order.
+        let children: Vec<Node> = node.children(&mut node.walk()).collect();
+        pending.extend(
+            children
+                .into_iter()
+                .rev()
+                .map(|child| (child, child_inside)),
+        );
     }
 }
 
@@ -273,5 +285,94 @@ impl Foo {
         );
 
         assert!(chunks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    /// A generated header can nest expressions far deeper than any call stack
+    /// holds frames: indexing a checkout that vendors FFmpeg aborted with a
+    /// stack overflow in this walk. The walk must not depend on stack depth.
+    #[test]
+    fn a_parse_tree_of_any_depth_is_walked_without_recursing() {
+        let depth = 300_000;
+        let mut source = String::from("int deep = ");
+        source.push_str(&"(".repeat(depth));
+        source.push('1');
+        source.push_str(&")".repeat(depth));
+        source.push_str(";\n");
+
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c::LANGUAGE.into())
+            .expect("load the C grammar");
+        let tree = parser
+            .parse(&source, None)
+            .expect("parse the nested source");
+        // Measured iteratively, so the check itself cannot overflow.
+        let tree_depth = {
+            let mut stack = vec![(tree.root_node(), 0usize)];
+            let mut max = 0;
+            while let Some((node, depth)) = stack.pop() {
+                max = max.max(depth);
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push((child, depth + 1));
+                }
+            }
+            max
+        };
+        assert!(
+            tree_depth > 200_000,
+            "the fixture must be deep enough to overflow a per-level walk, depth {tree_depth}"
+        );
+
+        // A stack a tenth of the default: a per-level recursive walk cannot fit.
+        let walked = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                extract_chunks(
+                    &tree,
+                    &source,
+                    &["function_definition", "declaration"],
+                    Path::new("/repo/deep.c"),
+                    "deep.c",
+                    "c",
+                )
+                .len()
+            })
+            .expect("spawn the small-stack thread")
+            .join();
+        assert!(walked.is_ok(), "the walk overflowed a 256 KiB stack");
+    }
+
+    /// The walk keeps its order and its rules: a splittable node is one chunk,
+    /// and splittable nodes inside it are not extracted again.
+    #[test]
+    fn a_nested_splittable_node_is_extracted_once_in_document_order() {
+        let source = "def outer():\n    def inner():\n        return 1\n    return inner\n\ndef later():\n    return 2\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .expect("load the Python grammar");
+        let tree = parser.parse(source, None).expect("parse");
+        let chunks = extract_chunks(
+            &tree,
+            source,
+            &["function_definition"],
+            Path::new("/repo/nested.py"),
+            "nested.py",
+            "python",
+        );
+        let texts: Vec<&str> = chunks.iter().map(|chunk| chunk.content.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "def outer():\n    def inner():\n        return 1\n    return inner",
+                "def later():\n    return 2",
+            ]
+        );
     }
 }
