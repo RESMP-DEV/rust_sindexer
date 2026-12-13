@@ -13,6 +13,12 @@
 #   sindexer-doctor            human-readable report
 #   sindexer-doctor --json     single JSON object on stdout
 #   sindexer-doctor --watch    append one JSON line to the watchdog log
+#   sindexer-doctor --repo DIR answer for one repository, in the fleet or not
+#
+# A repository that is expected and has no index is a failure, not a gap to
+# build around: the doctor reports it under "unindexed" with its repair and
+# exits non-zero. "No search results" from a repository with no collection is
+# not evidence that nothing exists there.
 
 # LaunchAgent/cron contexts start with PATH=/usr/bin:/bin, where brew's
 # coreutils `timeout` and OrbStack's `docker` do not exist; without this
@@ -36,6 +42,7 @@ Modes:
   (no argument)   human-readable report
   --json          single JSON object on stdout
   --watch         append one JSON line to the watchdog log
+  --repo DIR      one repository: exit 0 only if its index is completed
 
 Exit codes:
   0 healthy
@@ -73,7 +80,25 @@ REPOS=(
 	"$HOME/ccr-rust"
 	"$HOME/rust_sindexer"
 	"$HOME/codex"
+	# 2026-12-13: repositories where agents build and search. An unlisted
+	# repository is invisible here, which hid a finished LFM-3 retrieval
+	# trainer for a month.
+	"$HOME/AI-Proof-Algo"
+	"$HOME/Archives/projects/tune-env"
+	"$HOME/Archives/projects/lfm25-embedding-trainer"
+	"$HOME/agent-grounding"
+	"$HOME/arbiter"
 )
+# More expected repositories may be declared on this machine, one absolute
+# path per line, so adopting a repository needs no change here.
+if [ -f "$HOME/.config/sindexer/expected-repos" ]; then
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		''|'#'*) continue ;;
+		esac
+		REPOS+=("$line")
+	done <"$HOME/.config/sindexer/expected-repos"
+fi
 FRESH_WARN_DAYS=7
 
 now=$(date +%s)
@@ -106,6 +131,35 @@ probe_dim() { # $1=url  -> "dim ms" or "error"
 	fi
 	rm -f "$tmp"
 }
+
+# --- one repository, on demand ---------------------------------------------
+# An agent about to build in a repository asks this first. Exit 0 only when
+# that repository's index is completed and its collection exists.
+if [ "${1:-}" = "--repo" ]; then
+	target="${2:-}"
+	if [ -z "$target" ] || [ ! -d "$target" ]; then
+		jq -nc '{ok:false,detail:"--repo needs an existing directory"}'
+		exit 2
+	fi
+	state=$(timeout 20 "$HOME/.local/bin/sindexer" status "$target" 2>/dev/null)
+	[ -n "$state" ] || state='{"status":"failed","collection_exists":false}'
+	repo_status=$(printf '%s' "$state" | jq -r '.status // "unknown"' 2>/dev/null)
+	[ -n "$repo_status" ] || repo_status=unknown
+	has_collection=$(printf '%s' "$state" | jq -r '.collection_exists // false' 2>/dev/null)
+	if [ "$repo_status" = "completed" ] && [ "$has_collection" = "true" ]; then
+		jq -nc --arg repo "${target##*/}" --arg path "$target" \
+			'{ok:true,repo:$repo,path:$path,collection_exists:true,status:"completed"}'
+		exit 0
+	fi
+	case "$repo_status" in
+	indexing) repair="wait: an index run is in progress for this repository" ;;
+	*) repair="sindexer index $target" ;;
+	esac
+	jq -nc --arg repo "${target##*/}" --arg path "$target" \
+		--arg status "$repo_status" --arg collection "$has_collection" --arg repair "$repair" \
+		'{ok:false,repo:$repo,path:$path,collection_exists:$collection,status:$status,repair:$repair,detail:"no usable index: a search over this repository returns nothing, which is not evidence that nothing exists in it"}'
+	exit 2
+fi
 
 # --- wrapper ---------------------------------------------------------------
 if [ -x "$HOME/.local/bin/sindexer" ]; then
@@ -215,6 +269,7 @@ incomplete=0
 missing=0
 missing_collection=0
 archived=0
+unindexed_lines=""
 for r in ${REPOS[@]+"${REPOS[@]}"}; do
 	if [ ! -d "$r" ]; then
 		# An archived repo is not a missing manifest: it left the machine.
@@ -241,6 +296,10 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 			# collection (e.g. after a Milvus/etcd rebuild). Never report healthy.
 			warn
 			missing_collection=$((missing_collection + 1))
+			unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+				--arg reason "index manifest exists but its collection is absent from Milvus" \
+				--arg repair "sindexer update $r" \
+				'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 		elif [ "$age" -ge "$FRESH_WARN_DAYS" ]; then
 			# Manifest age alone is not staleness: the indexer may have
 			# nothing to do while the manifest timestamp stays old. Ask
@@ -258,6 +317,10 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 				in_milvus=false
 				warn
 				missing_collection=$((missing_collection + 1))
+				unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+					--arg reason "indexer reports the collection absent from Milvus" \
+					--arg repair "sindexer update $r" \
+					'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 				;;
 			*)
 				# status is the last run's state, not the index's health:
@@ -289,15 +352,23 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 			'{repo:$repo,path:$path,collection:$collection,in_milvus:$in_milvus,age_days:$age_days,current:$current}')
 		fresh_lines="${fresh_lines}${entry}"$'\n'
 	else
+		# The directory exists and is expected, but has no manifest: it has no
+		# index. That is a repair to run before anyone builds on it.
 		missing=$((missing + 1))
+		warn
 		entry=$(jq -nc \
 			--arg repo "${r##*/}" \
 			--arg path "$r" \
-			'{repo:$repo,path:$path,in_milvus:false,age_days:null}')
+			--arg repair "sindexer index $r" \
+			'{repo:$repo,path:$path,in_milvus:false,age_days:null,repair:$repair}')
 		fresh_lines="${fresh_lines}${entry}"$'\n'
+		unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
+			--arg reason "no index manifest" --arg repair "sindexer index $r" \
+			'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 	fi
 done
 fresh_json=$(printf '%s' "$fresh_lines" | jq -s -c '.')
+unindexed_json=$(printf '%s' "$unindexed_lines" | jq -s -c '.')
 j_fresh=$(jq -nc \
 	--argjson warn_days "$FRESH_WARN_DAYS" \
 	--argjson stale "$stale" \
@@ -307,7 +378,8 @@ j_fresh=$(jq -nc \
 	--argjson missing_collection "$missing_collection" \
 	--argjson archived "$archived" \
 	--argjson repos "$fresh_json" \
-	'{warn_days:$warn_days,stale:$stale,verified_current:$verified_current,incomplete:$incomplete,missing_manifest:$missing_manifest,missing_collection:$missing_collection,archived:$archived,repos:$repos}')
+	--argjson unindexed "$unindexed_json" \
+	'{warn_days:$warn_days,stale:$stale,verified_current:$verified_current,incomplete:$incomplete,missing_manifest:$missing_manifest,missing_collection:$missing_collection,archived:$archived,unindexed:$unindexed,unindexed_count:($unindexed|length),repos:$repos}')
 
 # --- informational: LM Studio fallback + Strix -------------------------------
 lms_dim=$(probe_dim "$LMS_URL" | cut -d' ' -f1)
@@ -352,6 +424,7 @@ case "${1:-}" in
       "embed 1236:    \(.embedding_endpoint.ok // false) host=\(.embedding_endpoint.host // "-") dim=\(.embedding_endpoint.dimension // "-") latency=\(.embedding_endpoint.latency_ms // "-")ms",
       "milvus:        \(.milvus.ok // false) collections=\(.milvus.n // "-") rows=\(.milvus.rows // "-") container=\(.milvus_container.state // "-")",
       "freshness:     stale=\(.freshness.stale) verified=\(.freshness.verified_current // 0) missing_manifest=\(.freshness.missing_manifest) missing_collection=\(.freshness.missing_collection // 0) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
+      (if (.freshness.unindexed_count // 0) > 0 then "unindexed:     \(.freshness.unindexed_count) expected repository or repositories have no usable index; repair before building on them:", (.freshness.unindexed[] | "  \(.repo): \(.reason) -> \(.repair)") else empty end),
       (if (.freshness.missing_collection // 0) > 0 then "missing_cols:  \([.freshness.repos[] | select(.in_milvus == false and .age_days != null) | .repo] | join(", "))" else empty end),
       "lmstudio 1234: dim=\(.lmstudio_fallback.dimension) (fallback)",
       "strix:         reachable=\(.strix.reachable)",

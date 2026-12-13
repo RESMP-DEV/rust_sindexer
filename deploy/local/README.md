@@ -16,6 +16,10 @@ repo stays the single source of truth.
   itself reads only process env, so the wrapper is the only place the
   profile enters. It execs this repo's `target/release/sindexer` directly.
 - `sindexer-doctor` — health monitor (`~/.local/bin/sindexer-doctor`).
+  `sindexer-doctor --repo DIR` answers for one repository, in the fleet or
+  not, and exits 0 only when its index is completed. Run it before building
+  in a repository: a search that returns nothing from an unindexed repository
+  is not evidence that nothing exists there.
   Checks the full semantic-search path: wrapper, persistent Strix CUDA
   embedding tunnel + endpoint model/runtime/device/dimension, Milvus port +
   collections + milvus tunnel agent state (the vector store itself runs on
@@ -67,4 +71,8 @@ after editing it.
   tools, which otherwise silently degrades the endpoint and collections
   checks into false "degraded" ticks.
 - The doctor's REPOS list is the monitored fleet; extend it there when new
-  repos are indexed.
+  repos are indexed. More expected repositories can be declared on one
+  machine in `~/.config/sindexer/expected-repos`, one absolute path per line.
+- An expected repository with no index is a failure: the doctor reports it
+  under `unindexed` with its repair (`sindexer index` or `sindexer update`)
+  and exits non-zero. `deploy/local/tests/sindexer-doctor-fleet.sh` proves it.

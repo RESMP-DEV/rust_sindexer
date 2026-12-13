@@ -223,6 +223,8 @@ cargo test walker       # file discovery
 cargo test splitter     # AST parsing
 cargo test overview     # structure overview
 cargo test lexical      # BM25 search
+
+deploy/local/tests/sindexer-doctor-fleet.sh   # doctor: fleet coverage and --repo
 ```
 
 Known flake: `mcp::tools::tests::test_index_codebase_updates_shared_status`

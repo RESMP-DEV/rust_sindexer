@@ -6,6 +6,21 @@ All notable changes to `rust_sindexer` will be documented in this file.
 
 ### Added
 
+- `sindexer-doctor --repo DIR`: answers for one repository, in the fleet or
+  not, and exits 0 only when its index is completed and its collection exists.
+- `~/.config/sindexer/expected-repos`: more expected repositories, one
+  absolute path per line, beside the doctor's REPOS list, which now also
+  names the repositories agents build and search in.
+- `deploy/local/tests/sindexer-doctor-fleet.sh`: runs the real doctor against
+  a fake HOME and fails before this change.
+
+### Fixed
+
+- The doctor reported `healthy` while an expected repository had no index:
+  a missing manifest was counted but did not lower the status, and a
+  repository absent from REPOS was invisible. Both now report under
+  `freshness.unindexed` with a repair and exit non-zero.
+
 - Repo overview verb: `sindexer overview <path> [--depth N] [--tokens N]
   [--human]` — directory skeleton with per-dir file counts and dominant
   extensions from a live gitignore-aware walk over all file types and empty
