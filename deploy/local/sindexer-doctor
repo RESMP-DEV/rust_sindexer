@@ -23,6 +23,19 @@
 # The expected fleet is every owned checkout in the agent grounding tree
 # (RESMP-DEV/<repo> under own-org), plus the roots named below that are not
 # owned checkouts. A hand-kept list drifted once and hid a finished trainer.
+#   sindexer-doctor --watch --repair
+#                              log, then run the bounded self-repair ladder
+#   sindexer-doctor --repair   run the self-repair ladder (human report too)
+#
+# The repair ladder runs at most once per 30 minutes and only after two
+# consecutive broken or degraded-with-dead-transport readings, and only while
+# Strix is reachable over ssh: (1) kickstart both tunnel launch agents,
+# (2) start sindexer-milvus.service over ssh when Milvus stays dead,
+# (3) restart sindexer-embed-gpu.service over ssh when the embed endpoint
+# stays dead. Every action appends one auditable JSON line to the watchdog
+# log; two failed ladders escalate to a printed read-only diagnosis command.
+# It never drops a collection, never reindexes, never changes the embedding
+# model or collection identity, and never prints credentials.
 
 # LaunchAgent/cron contexts start with PATH=/usr/bin:/bin, where brew's
 # coreutils `timeout` and OrbStack's `docker` do not exist; without this
@@ -49,6 +62,9 @@ Modes:
   --json          single JSON object on stdout
   --watch         append one JSON line to the watchdog log
   --repo DIR      one repository: exit 0 only if its index is completed
+  --watch --repair
+                  append one JSON line, then run the self-repair ladder
+  --repair        run the self-repair ladder (human report as usual)
 
 Exit codes:
   0 healthy
@@ -59,6 +75,21 @@ EOF
 	;;
 esac
 
+MODE=""
+REPAIR=0
+case "${1:-}" in
+--json)
+	MODE="--json"
+	;;
+--watch)
+	MODE="--watch"
+	[ "${2:-}" = "--repair" ] && REPAIR=1
+	;;
+--repair)
+	REPAIR=1
+	;;
+esac
+
 EMBED_AGENT="dev.resmp.sindexer-strix-embed-tunnel"
 MILVUS_AGENT="dev.resmp.sindexer-strix-milvus-tunnel"
 EMBED_URL="http://127.0.0.1:1236/v1"
@@ -66,6 +97,10 @@ EMBED_HEALTH_URL="http://127.0.0.1:1236/health"
 LMS_URL="http://127.0.0.1:1234/v1"
 EXPECTED_DIM=1536
 LOG="$HOME/Library/Logs/sindexer-doctor.log"
+REPAIR_STATE_DIR="$HOME/.cache/sindexer-doctor-repair"
+REPAIR_STATE_FILE="$REPAIR_STATE_DIR/state.json"
+REPAIR_RATE_LIMIT_SECS=1800
+REPAIR_WAIT="${SINDEXER_DOCTOR_REPAIR_WAIT:-20}"
 
 # The indexed fleet (2026-09-24 bring-up, extended 2026-12-07 with active
 # local-first memory and project roots). Extend here when new repos are added.
@@ -172,6 +207,8 @@ FRESH_WARN_DAYS=7
 
 now=$(date +%s)
 STATUS=0
+embed_dead=0
+milvus_dead=0
 
 bad() { [ "$STATUS" -lt 2 ] && STATUS=2 || true; }
 shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -301,12 +338,15 @@ embed_device=$(printf '%s' "$embed_health" | jq -r '.device // ""' 2>/dev/null)
 if [ "$dim" = "error" ]; then
 	j_embedding_endpoint=$(jq -nc '{ok:false,detail:"no response on 1236"}')
 	bad
+	embed_dead=1
 elif ! [[ "$dim" =~ ^[0-9]+$ ]]; then
 	j_embedding_endpoint=$(jq -nc --arg detail "unexpected probe result: $dim" '{ok:false,detail:$detail}')
 	bad
+	embed_dead=1
 elif [ "$dim" != "$EXPECTED_DIM" ]; then
 	j_embedding_endpoint=$(jq -nc --argjson dim "$dim" --arg detail "expected $EXPECTED_DIM" '{ok:false,dimension:$dim,detail:$detail}')
 	bad
+	embed_dead=1
 else
 	[[ "$ms" =~ ^[0-9]+$ ]] || ms=0
 	if [ "$embed_runtime" = "cuda-mxfp4" ] &&
@@ -365,6 +405,7 @@ else
 	j_milvus='"ok":false,"detail":"port 19530 closed"'
 	j_container=$(jq -nc '{state:"down"}')
 	bad
+	milvus_dead=1
 fi
 
 # --- index freshness --------------------------------------------------------
@@ -524,6 +565,111 @@ fi
 j_disk=$(du -sm "$HOME/milvus/volumes" 2>/dev/null | awk '{print $1}')
 [ -n "$j_disk" ] || j_disk=0
 
+# --- self-repair ladder ------------------------------------------------------
+repair_audit() { # $1=attempted $2=command $3=exit_code $4=reprobe
+	mkdir -p "$(dirname "$LOG")"
+	jq -nc --arg attempted "$1" --arg command "$2" --argjson exit_code "$3" --arg reprobe "$4" \
+		'{type:"repair_action",attempted:$attempted,command:$command,exit_code:$exit_code,reprobe:$reprobe}' \
+		>>"$LOG"
+}
+
+write_repair_state() { # $1=streak $2=failures $3=last_ladder_epoch
+	mkdir -p "$REPAIR_STATE_DIR"
+	jq -nc --argjson streak "$1" --argjson failures "$2" --argjson last "$3" \
+		'{broken_streak:$streak,ladder_failures:$failures,last_ladder_epoch:$last}' \
+		>"$REPAIR_STATE_FILE"
+}
+
+if [ "$REPAIR" -eq 1 ]; then
+	mkdir -p "$REPAIR_STATE_DIR"
+	now_ts=$(date +%s)
+	state='{}'
+	[ -f "$REPAIR_STATE_FILE" ] && state=$(cat "$REPAIR_STATE_FILE" 2>/dev/null || printf '{}')
+	streak=$(printf '%s' "$state" | jq -r '.broken_streak // 0' 2>/dev/null || echo 0)
+	failures=$(printf '%s' "$state" | jq -r '.ladder_failures // 0' 2>/dev/null || echo 0)
+	last_run=$(printf '%s' "$state" | jq -r '.last_ladder_epoch // 0' 2>/dev/null || echo 0)
+
+	transport_dead=0
+	[ "$embed_dead" -eq 1 ] && transport_dead=1
+	[ "$milvus_dead" -eq 1 ] && transport_dead=1
+	if [ "$STATUS" -ge 1 ] && [ "$transport_dead" -eq 1 ]; then
+		if [ "$streak" -lt 1 ]; then
+			# First broken reading: record only, act on the next one.
+			write_repair_state 1 "$failures" "$last_run"
+		elif [ $((now_ts - last_run)) -lt "$REPAIR_RATE_LIMIT_SECS" ]; then
+			: # rate-limited; do nothing this run
+		elif [ "$j_strix" != '"reachable":true' ]; then
+			# Never act when Strix is unreachable over ssh.
+			write_repair_state 0 "$failures" "$last_run"
+		else
+			streak=0
+			last_run=$now_ts
+			# (1) kickstart both tunnel launch agents, wait, re-probe.
+			timeout "$REPAIR_WAIT" launchctl kickstart -k "gui/$(id -u)/$EMBED_AGENT" >/dev/null 2>&1
+			rc=$?
+			sleep "$REPAIR_WAIT"
+			repair_audit "kickstart $EMBED_AGENT" \
+				"launchctl kickstart -k gui/$(id -u)/$EMBED_AGENT" "$rc" ""
+			timeout "$REPAIR_WAIT" launchctl kickstart -k "gui/$(id -u)/$MILVUS_AGENT" >/dev/null 2>&1
+			rc=$?
+			sleep "$REPAIR_WAIT"
+			repair_audit "kickstart $MILVUS_AGENT" \
+				"launchctl kickstart -k gui/$(id -u)/$MILVUS_AGENT" "$rc" ""
+			dim_ms=$(probe_dim "$EMBED_URL")
+			ndim=${dim_ms%% *}
+			mv_port=$(nc -z -w 2 127.0.0.1 19530 >/dev/null 2>&1 && echo open || echo closed)
+			embed_dead_now=0
+			[[ "$ndim" =~ ^[0-9]+$ ]] || embed_dead_now=1
+			repair_audit "tunnel kickstart reprobe" "(probe)" 0 \
+				"embed_dim=$ndim,milvus=$mv_port"
+			# (2) only when Strix is reachable and Milvus stays dead.
+			if [ "$mv_port" = "closed" ]; then
+				ssh_cmd='timeout 125 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt "timeout 120 systemctl start sindexer-milvus.service"'
+				timeout 125 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt \
+					'timeout 120 systemctl start sindexer-milvus.service' >/dev/null 2>&1
+				rc=$?
+				sleep "$REPAIR_WAIT"
+				mv_port=$(nc -z -w 2 127.0.0.1 19530 >/dev/null 2>&1 && echo open || echo closed)
+				repair_audit "start sindexer-milvus.service" "$ssh_cmd" "$rc" "milvus=$mv_port"
+			fi
+			# (3) only when ssh works and the embed endpoint stays dead.
+			if [ "$embed_dead_now" -eq 1 ]; then
+				ssh_cmd='timeout 35 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt "timeout 30 systemctl restart sindexer-embed-gpu.service"'
+				timeout 35 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt \
+					'timeout 30 systemctl restart sindexer-embed-gpu.service' >/dev/null 2>&1
+				rc=$?
+				sleep "$REPAIR_WAIT"
+				dim_ms=$(probe_dim "$EMBED_URL")
+				ndim=${dim_ms%% *}
+				embed_dead_now=0
+				[[ "$ndim" =~ ^[0-9]+$ ]] || embed_dead_now=1
+				repair_audit "restart sindexer-embed-gpu.service" "$ssh_cmd" "$rc" "embed_dim=$ndim"
+			fi
+			if [ "$embed_dead_now" -eq 0 ] && [ "$mv_port" = "open" ]; then
+				failures=0
+			else
+				failures=$((failures + 1))
+				if [ "$failures" -ge 2 ]; then
+					run_dir="$REPAIR_STATE_DIR/run-$(date +%s)"
+					mkdir -p "$run_dir"
+					diag_cmd="ccr-worker-lease --cwd /Users/kearm/rust_sindexer --read-only --timeout-profile review --output $run_dir/diag.md 'Diagnose the sindexer semantic stack: run sindexer-doctor --json, read ~/Library/Logs/sindexer-doctor.log and the strix embed/milvus tunnel stderr logs. Read-only: change nothing; never drop a collection; never reindex; never change the embedding model or collection identity; never print credentials. Report root cause with file:line or command evidence.'"
+					jq -nc --arg ts "$now_ts" --argjson failures "$failures" --arg run_dir "$run_dir" --arg diag "$diag_cmd" \
+						'{type:"escalation",recorded_at:$ts,ladder_failures:$failures,run_dir:$run_dir,diagnosis_command:$diag}' \
+						>"$run_dir/escalation.json"
+					jq -nc --arg ts "$now_ts" --argjson failures "$failures" --arg run_dir "$run_dir" --arg diag "$diag_cmd" \
+						'{type:"escalation",recorded_at:$ts,ladder_failures:$failures,run_dir:$run_dir,diagnosis_command:$diag}' \
+						>>"$LOG"
+					printf '%s\n' "$diag_cmd"
+				fi
+			fi
+			write_repair_state "$streak" "$failures" "$last_run"
+		fi
+	else
+		# Healthy or transport alive: reset the broken streak.
+		write_repair_state 0 "$failures" "$last_run"
+	fi
+fi
+
 # --- emit -------------------------------------------------------------------
 case "$STATUS" in
 0) status_word="healthy" ;;
@@ -536,11 +682,12 @@ json() {
 		"$now" "$status_word" "$j_wrapper" "$j_embedding_agent" "$j_embedding_endpoint" "$j_milvus" "$j_container" "$j_fresh" "$j_lms" "$j_strix" "$j_disk"
 }
 
-case "${1:-}" in
+case "$MODE" in
 --json)
 	json
 	;;
 --watch)
+	mkdir -p "$(dirname "$LOG")"
 	json >>"$LOG"
 	tail -n 2000 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
 	;;

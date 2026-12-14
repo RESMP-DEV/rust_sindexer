@@ -1,0 +1,257 @@
+"""Tests for the deploy/local/sindexer-doctor self-repair ladder."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+DOCTOR = Path(__file__).resolve().parent.parent / "deploy" / "local" / "sindexer-doctor"
+
+FAKE_LAUNCHCTL = """#!/usr/bin/env bash
+log="${FAKE_LOG:?}"
+if [ "$1" = "list" ]; then
+  printf '1234\\t-\\tdev.resmp.sindexer-strix-embed-tunnel\\n'
+  printf '1235\\t-\\tdev.resmp.sindexer-strix-milvus-tunnel\\n'
+  exit 0
+fi
+printf '%s\\n' "$*" >>"$log/kickstart.log"
+exit 0
+"""
+
+FAKE_SSH = """#!/usr/bin/env bash
+log="${FAKE_LOG:?}"
+printf '%s\\n' "$*" >>"$log/ssh.log"
+exit "${SSH_EXIT:-0}"
+"""
+
+FAKE_CURL = """#!/usr/bin/env bash
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w|-H|-d|--max-time) shift 2 ;;
+    -s|-f|-S) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  *:1236/v1/embeddings*)
+    if [ "${EMBED_DEAD:-0}" = "1" ]; then exit 7; fi
+    jq -nc '{data:[{embedding:[range(0;1536)]}]}' >"$out" || exit 7
+    printf '0.010000'
+    exit 0
+    ;;
+  *:1236/health*)
+    printf '{"model":"jina-code-embeddings-1.5b","runtime":"cuda-mxfp4","device":"NVIDIA GeForce RTX 5070 Laptop GPU"}'
+    exit 0
+    ;;
+  *) exit 7 ;;
+esac
+"""
+
+FAKE_NC = """#!/usr/bin/env bash
+if [ "${NC_RESULT:-open}" = "open" ]; then exit 0; else exit 1; fi
+"""
+
+FAKE_SLEEP = """#!/usr/bin/env bash
+exit 0
+"""
+
+FAKE_SINDEXER = """#!/usr/bin/env bash
+printf '{"collections":[{"name":"col-a","row_count":10}]}\\n'
+exit 0
+"""
+
+
+def _setup(harness: Path) -> Path:
+    fakes = harness / ".orbstack" / "bin"
+    fakes.mkdir(parents=True)
+    log = harness / "fakes-log"
+    log.mkdir()
+    for name, body in [
+        ("launchctl", FAKE_LAUNCHCTL),
+        ("ssh", FAKE_SSH),
+        ("curl", FAKE_CURL),
+        ("nc", FAKE_NC),
+        ("sleep", FAKE_SLEEP),
+        ("sindexer", FAKE_SINDEXER),
+    ]:
+        p = fakes / name
+        p.write_text(body)
+        p.chmod(0o755)
+    local_bin = harness / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    s = local_bin / "sindexer"
+    s.write_text(FAKE_SINDEXER)
+    s.chmod(0o755)
+    return log
+
+
+def _run(
+    harness: Path,
+    log: Path,
+    *args: str,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "HOME": str(harness),
+        "PATH": "/usr/bin:/bin:/opt/homebrew/bin",
+        "FAKE_LOG": str(log),
+        "SINDEXER_DOCTOR_REPAIR_WAIT": "1",
+    }
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        ["/usr/bin/env", "bash", str(DOCTOR), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def _log_lines(harness: Path) -> list[dict]:
+    log = harness / "Library" / "Logs" / "sindexer-doctor.log"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+
+
+def _repair_log_lines(harness: Path) -> list[dict]:
+    return [e for e in _log_lines(harness) if e.get("type") == "repair_action"]
+
+
+def test_single_broken_reading_takes_no_action(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    res = _run(harness, log, "--watch", "--repair", extra_env={"NC_RESULT": "closed"})
+    assert res.returncode == 2
+    assert not (log / "kickstart.log").exists()
+    ssh_log = log / "ssh.log"
+    assert not ssh_log.exists() or not any(
+        "systemctl" in line for line in ssh_log.read_text().splitlines()
+    )
+    state = json.loads((harness / ".cache" / "sindexer-doctor-repair" / "state.json").read_text())
+    assert state["broken_streak"] == 1
+
+
+def test_ladder_order_on_two_broken_readings(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    closed = {"NC_RESULT": "closed"}
+    assert _run(harness, log, "--watch", "--repair", extra_env=closed).returncode == 2
+    res = _run(harness, log, "--watch", "--repair", extra_env=closed)
+    assert res.returncode == 2
+    kicks = (log / "kickstart.log").read_text().splitlines()
+    assert kicks[0].endswith("dev.resmp.sindexer-strix-embed-tunnel")
+    assert kicks[1].endswith("dev.resmp.sindexer-strix-milvus-tunnel")
+    ssh_lines = (log / "ssh.log").read_text().splitlines()
+    assert any("systemctl start sindexer-milvus.service" in line for line in ssh_lines)
+    assert not any("restart sindexer-embed-gpu.service" in line for line in ssh_lines)
+    audits = _repair_log_lines(harness)
+    assert audits
+    for entry in audits:
+        assert set(entry) >= {"attempted", "command", "exit_code", "reprobe"}
+
+
+def test_unreachable_strix_never_acts(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    assert _run(
+        harness, log, "--watch", "--repair", extra_env={"NC_RESULT": "closed"}
+    ).returncode == 2
+    _run(
+        harness,
+        log,
+        "--watch",
+        "--repair",
+        extra_env={"SSH_EXIT": "255", "NC_RESULT": "closed"},
+    )
+    assert not (log / "kickstart.log").exists()
+    ssh_log = log / "ssh.log"
+    if ssh_log.exists():
+        assert not any("systemctl" in line for line in ssh_log.read_text().splitlines())
+
+
+def test_rate_limit_suppresses_ladder(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    state_dir = harness / ".cache" / "sindexer-doctor-repair"
+    state_dir.mkdir(parents=True)
+    (state_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "broken_streak": 1,
+                "ladder_failures": 0,
+                "last_ladder_epoch": int(time.time()),
+            }
+        )
+    )
+    res = _run(harness, log, "--watch", "--repair", extra_env={"NC_RESULT": "closed"})
+    assert res.returncode == 2
+    assert not (log / "kickstart.log").exists()
+    assert json.loads((state_dir / "state.json").read_text())["last_ladder_epoch"] != 0
+    _run(harness, log, "--watch", "--repair", extra_env={"NC_RESULT": "closed"})
+    assert not (log / "kickstart.log").exists()
+
+
+def test_escalation_after_two_failed_ladders(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    broken = {"NC_RESULT": "closed"}
+    _run(harness, log, "--watch", "--repair", extra_env=broken)  # streak 1
+    _run(harness, log, "--watch", "--repair", extra_env=broken)  # ladder 1 -> failures 1
+    state_path = harness / ".cache" / "sindexer-doctor-repair" / "state.json"
+    state = json.loads(state_path.read_text())
+    assert state["ladder_failures"] == 1
+    state["last_ladder_epoch"] = 0
+    state_path.write_text(json.dumps(state))
+    _run(harness, log, "--watch", "--repair", extra_env=broken)  # streak 1
+    res = _run(harness, log, "--watch", "--repair", extra_env=broken)  # ladder 2 -> escalation
+    assert res.returncode == 2
+    assert "ccr-worker-lease --cwd /Users/kearm/rust_sindexer --read-only" in res.stdout
+    assert "--timeout-profile review" in res.stdout
+    repair_dir = harness / ".cache" / "sindexer-doctor-repair"
+    run_dirs = [d for d in repair_dir.glob("run-*") if d.is_dir()]
+    assert len(run_dirs) == 1
+    esc = json.loads((run_dirs[0] / "escalation.json").read_text())
+    assert esc["ladder_failures"] == 2
+    assert "never drop a collection" in esc["diagnosis_command"]
+    assert esc["type"] == "escalation"
+
+
+def test_embed_restart_step_runs_only_when_embed_dead(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    dead = {"EMBED_DEAD": "1"}
+    _run(harness, log, "--watch", "--repair", extra_env=dead)
+    _run(harness, log, "--watch", "--repair", extra_env=dead)
+    ssh_lines = (log / "ssh.log").read_text().splitlines()
+    assert any("restart sindexer-embed-gpu.service" in line for line in ssh_lines)
+    assert not any("systemctl start sindexer-milvus.service" in line for line in ssh_lines)
+
+
+def test_unchanged_output_without_repair(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    res = _run(harness, log)
+    assert res.returncode == 0
+    assert res.stdout.startswith("status:")
+    assert not (harness / ".cache" / "sindexer-doctor-repair").exists()
+    res = _run(harness, log, "--watch")
+    assert res.returncode == 0
+    assert not (log / "kickstart.log").exists()
+    lines = _log_lines(harness)
+    assert len(lines) == 1
+    assert lines[0]["status"] == "healthy"
+    assert "repair_action" not in json.dumps(lines)
