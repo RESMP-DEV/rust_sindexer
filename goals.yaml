@@ -1,0 +1,60 @@
+tasks:
+  - name: make-project-compile
+    prompt: |
+      Make /Users/kearm/RClaude-Context compile with `cargo check`.
+
+      Run cargo check, identify compile errors, fix them.
+      Repeat until no errors.
+
+      The project is a Rust MCP server for code indexing using tree-sitter and Milvus.
+    priority: P0
+
+  - name: verify-mcp-tools
+    prompt: |
+      Verify the MCP tools in /Users/kearm/RClaude-Context/src/mcp/tools.rs work correctly with rmcp 0.12.
+
+      Research rmcp 0.12 API if needed to understand the correct patterns.
+      Ensure all 4 tools are properly defined:
+      - index_codebase
+      - search_code
+      - get_indexing_status
+      - clear_index
+    priority: P0
+
+  - name: test-tree-sitter-parsing
+    prompt: |
+      Write and run a test that verifies tree-sitter parsing works in /Users/kearm/RClaude-Context.
+
+      Test that the splitter module can parse at least Python and Rust code.
+      Create tests/splitter_integration.rs if needed.
+    priority: P1
+
+  - name: test-embedding-client
+    prompt: |
+      Test the embedding client in /Users/kearm/RClaude-Context/src/embedding/mod.rs.
+
+      It should connect to localhost:8100/v1/embeddings and use jina-v3 model.
+      Create a basic integration test to verify it works.
+    priority: P1
+
+  - name: benchmark-walker
+    prompt: |
+      Benchmark the file walker in /Users/kearm/RClaude-Context/src/walker/mod.rs.
+
+      Walk a codebase and measure performance.
+      Compare to the original JavaScript implementation's expected performance.
+      Should be significantly faster due to parallelism.
+    priority: P2
+
+  - name: optimize-for-speed
+    prompt: |
+      Profile and optimize /Users/kearm/RClaude-Context for maximum indexing speed.
+
+      Focus on:
+      - Parallel file walking
+      - Parallel AST parsing
+      - Batch embedding
+      - Async Milvus operations
+
+      This should be orders of magnitude faster than the JavaScript version.
+    priority: P2

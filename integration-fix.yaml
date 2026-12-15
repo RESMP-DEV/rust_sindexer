@@ -1,0 +1,68 @@
+tasks:
+  - name: fix-indexer-milvus
+    prompt: |
+      Fix /Users/kearm/RClaude-Context/src/mcp/indexer.rs
+
+      The issue is at line 317 where insert_batch is called incorrectly.
+
+      Current code has:
+        let result = client.insert_batch(&batch_data).await;
+
+      Where batch_data is Vec<(CodeChunk, EmbeddingVector)>.
+
+      But MilvusClient::insert_batch expects (collection: &str, data: &[InsertRow]).
+
+      You need to:
+      1. Get the collection name from somewhere (add it as parameter or state)
+      2. Convert (CodeChunk, EmbeddingVector) tuples into InsertRow structs
+
+      Look at the existing insert_with_embeddings method in vectordb/client.rs for reference on how to construct InsertRow from CodeChunk and embedding.
+
+      Read the surrounding code context first to understand how to fix this properly.
+    priority: P0
+
+  - name: fix-state-search-hit
+    prompt: |
+      Fix /Users/kearm/RClaude-Context/src/mcp/state.rs at line 181.
+
+      The code has:
+        chunk: hit.chunk,
+
+      But SearchHit struct only has: id, score, content, metadata
+
+      You need to construct a CodeChunk from the SearchHit fields. Look at the CodeChunk struct definition in types.rs and figure out how to build it from the SearchHit data.
+
+      Read the file first to understand the context.
+    priority: P0
+
+  - name: fix-state-insert-with-embeddings
+    prompt: |
+      Fix /Users/kearm/RClaude-Context/src/mcp/state.rs at line 197.
+
+      The code calls:
+        .insert_with_embeddings(collection, chunks, &embeddings)
+
+      But the method signature expects:
+        insert_with_embeddings(&self, collection: &str, chunks: Vec<CodeChunk>, embeddings: &[Vec<f32>])
+
+      The issue is chunks is &[CodeChunk] but needs to be Vec<CodeChunk>.
+
+      Fix by converting the slice to Vec with .to_vec()
+    priority: P0
+
+  - name: fix-mcp-tools-rmcp
+    prompt: |
+      Fix /Users/kearm/RClaude-Context/src/mcp/tools.rs
+
+      The rmcp #[tool_router] macro is not working correctly.
+
+      Read the rmcp 0.12 documentation using Context7 or web search to understand the correct pattern for implementing tool handlers.
+
+      The tools should:
+      1. index_codebase(path, force) -> IndexResult
+      2. search_code(path, query, limit) -> Vec<SearchResult>
+      3. get_indexing_status(path) -> IndexStatus
+      4. clear_index(path) -> ClearResult
+
+      Fix the handler signatures to match what rmcp expects.
+    priority: P0

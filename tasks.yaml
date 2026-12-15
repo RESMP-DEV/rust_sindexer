@@ -1,0 +1,383 @@
+# RClaude-Context: High-Performance Rust MCP Server
+# Submit with: alphaheng tasks add /Users/kearm/RClaude-Context/tasks.yaml
+
+tasks:
+  # === PROJECT SETUP (P0) ===
+  - name: cargo-toml
+    prompt: |
+      Write /Users/kearm/RClaude-Context/Cargo.toml with these dependencies:
+      - rmcp = { version = "0.12", features = ["server", "transport-io"] }
+      - tokio = { version = "1", features = ["full"] }
+      - rayon = "1.10"
+      - ignore = "0.4"
+      - tree-sitter = "0.26"
+      - tree-sitter-python, tree-sitter-javascript, tree-sitter-typescript = "0.23"
+      - tree-sitter-rust, tree-sitter-go, tree-sitter-java, tree-sitter-cpp = "0.23"
+      - reqwest = { version = "0.12", features = ["json"] }
+      - serde = { version = "1", features = ["derive"] }
+      - serde_json = "1"
+      - anyhow = "1", thiserror = "2"
+      - tracing = "0.1", tracing-subscriber = "0.3"
+      - dashmap = "6", parking_lot = "0.12"
+      - uuid = { version = "1", features = ["v4"] }
+      - sha2 = "0.10", hex = "0.4"
+      - schemars = "0.8"
+      Use edition = "2021". Add release profile with lto = true.
+    priority: P0
+
+  - name: lib-rs-structure
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/lib.rs declaring modules:
+      pub mod walker;
+      pub mod splitter;
+      pub mod embedding;
+      pub mod vectordb;
+      pub mod mcp;
+      pub mod config;
+      pub mod types;
+      Create the corresponding directories and empty mod.rs files.
+    priority: P0
+
+  # === TYPES AND CONFIG (P0) ===
+  - name: types-module
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/types.rs with core types:
+      - CodeChunk { id: String, content: String, file_path: PathBuf, relative_path: String, start_line: u32, end_line: u32, language: String }
+      - EmbeddingVector { vector: Vec<f32>, dimension: usize }
+      - IndexStatus { total_files: usize, processed_files: usize, total_chunks: usize, status: IndexState }
+      - IndexState enum { Idle, Indexing, Completed, Failed }
+      Derive Serialize, Deserialize, Clone, Debug. Use schemars::JsonSchema.
+    priority: P0
+
+  - name: config-module
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/config.rs with:
+      - Config struct with embedding_url, embedding_model, milvus_url, chunk_size, chunk_overlap, batch_size, concurrency
+      - Default impl with localhost:8100 for embeddings, localhost:19530 for milvus
+      - Load from environment variables with defaults
+      - SUPPORTED_EXTENSIONS: .py, .rs, .js, .ts, .tsx, .jsx, .go, .java, .cpp, .c, .h
+      - DEFAULT_IGNORE_PATTERNS: node_modules, .git, target, dist, build, __pycache__, .venv
+    priority: P0
+
+  # === FILE WALKER (P0) ===
+  - name: walker-analyze-js
+    prompt: |
+      Read ~/.npm/_npx/3aea99e9ad4d1a82/node_modules/@zilliz/claude-context-core/dist/context.js
+      Extract and document:
+      1. DEFAULT_SUPPORTED_EXTENSIONS list
+      2. DEFAULT_IGNORE_PATTERNS list
+      3. How getCodeFiles() discovers files
+      4. How loadIgnorePatterns() works with .gitignore
+      Write analysis to /Users/kearm/RClaude-Context/docs/walker-analysis.md
+    priority: P0
+
+  - name: walker-implementation
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/walker/mod.rs implementing parallel file discovery:
+      - Use `ignore` crate's WalkBuilder for .gitignore support
+      - Filter by supported extensions from config
+      - Use rayon for parallel directory walking
+      - pub fn walk_codebase(path: &Path, config: &Config) -> Result<Vec<PathBuf>>
+      - Return sorted list of files
+      - Handle symlinks safely
+      Make it FAST - this is the performance-critical path.
+    priority: P0
+    dependencies:
+      - config-module
+
+  # === TREE-SITTER SPLITTER (P0) ===
+  - name: splitter-analyze-js
+    prompt: |
+      Read ~/.npm/_npx/3aea99e9ad4d1a82/node_modules/@zilliz/claude-context-core/dist/splitter/ast-splitter.js
+      Extract and document:
+      1. SPLITTABLE_NODE_TYPES for each language (python, javascript, typescript, java, cpp, go, rust)
+      2. extractChunks() algorithm
+      3. refineChunks() logic for handling large chunks
+      4. How chunk overlap works
+      Write analysis to /Users/kearm/RClaude-Context/docs/splitter-analysis.md
+    priority: P0
+
+  - name: splitter-parser-setup
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/splitter/parsers.rs:
+      - Create a LanguageParser struct holding tree_sitter::Parser
+      - Implement get_parser(language: &str) -> Option<Parser>
+      - Support: python, javascript, typescript, rust, go, java, cpp, c
+      - Cache parsers using OnceCell or lazy_static
+      - Map file extensions to languages
+    priority: P0
+
+  - name: splitter-node-types
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/splitter/node_types.rs defining splittable AST nodes per language:
+      - Python: function_definition, class_definition, decorated_definition, async_function_definition
+      - JavaScript/TypeScript: function_declaration, arrow_function, class_declaration, method_definition, export_statement
+      - Rust: function_item, impl_item, struct_item, enum_item, trait_item, mod_item
+      - Go: function_declaration, method_declaration, type_declaration
+      - Java: method_declaration, class_declaration, interface_declaration, constructor_declaration
+      - C++: function_definition, class_specifier, namespace_definition
+      Use a HashMap<&str, Vec<&str>> or similar.
+    priority: P0
+
+  - name: splitter-chunk-extractor
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/splitter/extractor.rs:
+      - fn extract_chunks(tree: &Tree, source: &str, node_types: &[&str], file_path: &Path) -> Vec<CodeChunk>
+      - Recursively walk AST looking for splittable node types
+      - Extract source text for each matched node
+      - Track start_line and end_line from node positions
+      - Handle nested structures (e.g., methods inside classes)
+      - Generate unique chunk IDs using sha256(relative_path + start_line + content)
+    priority: P0
+    dependencies:
+      - types-module
+      - splitter-node-types
+
+  - name: splitter-refinement
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/splitter/refine.rs:
+      - fn refine_chunks(chunks: Vec<CodeChunk>, max_size: usize, overlap: usize) -> Vec<CodeChunk>
+      - Split chunks larger than max_size into smaller pieces
+      - Maintain overlap between adjacent pieces
+      - Prefer splitting at line boundaries
+      - Update line numbers appropriately
+    priority: P0
+    dependencies:
+      - splitter-chunk-extractor
+
+  - name: splitter-mod
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/splitter/mod.rs:
+      - pub mod parsers; pub mod node_types; pub mod extractor; pub mod refine;
+      - pub struct CodeSplitter { config: Config }
+      - impl CodeSplitter { pub fn split_file(&self, path: &Path) -> Result<Vec<CodeChunk>> }
+      - Detect language from extension
+      - Parse with tree-sitter
+      - Extract and refine chunks
+      - Use rayon for parallel file processing in split_files(&self, paths: &[PathBuf])
+    priority: P0
+    dependencies:
+      - splitter-parser-setup
+      - splitter-refinement
+
+  # === EMBEDDING CLIENT (P0) ===
+  - name: embedding-analyze-js
+    prompt: |
+      Read ~/.npm/_npx/3aea99e9ad4d1a82/node_modules/@zilliz/claude-context-core/dist/embedding/openai-embedding.js
+      Document:
+      1. API request format for embeddings
+      2. Batch embedding logic
+      3. Response parsing
+      4. Error handling
+      Write to /Users/kearm/RClaude-Context/docs/embedding-analysis.md
+    priority: P0
+
+  - name: embedding-client
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/embedding/mod.rs:
+      - EmbeddingClient struct with reqwest::Client and config
+      - async fn embed(&self, text: &str) -> Result<EmbeddingVector>
+      - async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingVector>>
+      - POST to {embedding_url}/v1/embeddings with {"input": [...], "model": "..."}
+      - Parse response.data[].embedding
+      - Use connection pooling
+      - Batch size configurable (default 100)
+      Target: http://localhost:8100/v1/embeddings with model "jina-v3"
+    priority: P0
+    dependencies:
+      - types-module
+      - config-module
+
+  # === MILVUS CLIENT (P0) ===
+  - name: milvus-analyze-api
+    prompt: |
+      Research Milvus v2 REST API:
+      - POST /v2/vectordb/collections/create
+      - POST /v2/vectordb/entities/insert
+      - POST /v2/vectordb/entities/search
+      - POST /v2/vectordb/entities/delete
+      - GET /v2/vectordb/collections/describe
+      Document request/response formats to /Users/kearm/RClaude-Context/docs/milvus-api.md
+    priority: P0
+
+  - name: milvus-types
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/vectordb/types.rs with Milvus API types:
+      - CreateCollectionRequest, InsertRequest, SearchRequest, DeleteRequest
+      - CollectionSchema, FieldSchema
+      - SearchResult, InsertResult
+      - MilvusError enum
+      All with Serialize/Deserialize.
+    priority: P0
+
+  - name: milvus-client
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/vectordb/client.rs:
+      - MilvusClient struct with reqwest::Client and base_url
+      - async fn create_collection(&self, name: &str, dimension: usize) -> Result<()>
+      - async fn has_collection(&self, name: &str) -> Result<bool>
+      - async fn insert(&self, collection: &str, docs: Vec<Document>) -> Result<()>
+      - async fn search(&self, collection: &str, vector: &[f32], top_k: usize) -> Result<Vec<SearchHit>>
+      - async fn delete(&self, collection: &str, filter: &str) -> Result<()>
+      Target: http://localhost:19530
+    priority: P0
+    dependencies:
+      - milvus-types
+
+  - name: milvus-mod
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/vectordb/mod.rs:
+      - pub mod types; pub mod client;
+      - Re-export MilvusClient and key types
+      - Helper fn collection_name_from_path(path: &Path) -> String (sanitized, hashed)
+    priority: P0
+    dependencies:
+      - milvus-client
+
+  # === MCP SERVER (P0) ===
+  - name: mcp-tools-spec
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/mcp/tools.rs defining MCP tools:
+      1. index_codebase { path: String, force: bool } -> IndexResult
+      2. search_code { path: String, query: String, limit: u32 } -> Vec<SearchResult>
+      3. get_indexing_status { path: String } -> IndexStatus
+      4. clear_index { path: String } -> ClearResult
+      Use #[tool] macro from rmcp. Include JSON schemas via schemars.
+    priority: P0
+    dependencies:
+      - types-module
+
+  - name: mcp-context-state
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/mcp/state.rs:
+      - ContextState struct holding:
+        - config: Config
+        - embedding_client: EmbeddingClient
+        - milvus_client: MilvusClient
+        - indexing_status: DashMap<PathBuf, IndexStatus>
+        - splitter: CodeSplitter
+      - impl ContextState with new() and methods for each tool operation
+      - Use Arc<ContextState> for shared state
+    priority: P0
+    dependencies:
+      - config-module
+      - embedding-client
+      - milvus-mod
+      - splitter-mod
+
+  - name: mcp-indexer
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/mcp/indexer.rs:
+      - async fn index_codebase(state: &ContextState, path: &Path, force: bool) -> Result<IndexResult>
+      - Walk files with walker
+      - Split files in parallel with rayon
+      - Batch embed chunks (100 at a time)
+      - Insert into Milvus in batches
+      - Update indexing_status throughout
+      - Use tokio::spawn for background processing
+      THIS IS THE CRITICAL PATH - make it parallel and fast!
+    priority: P0
+    dependencies:
+      - mcp-context-state
+      - walker-implementation
+
+  - name: mcp-searcher
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/mcp/searcher.rs:
+      - async fn search_code(state: &ContextState, path: &Path, query: &str, limit: u32) -> Result<Vec<SearchResult>>
+      - Embed query
+      - Search Milvus
+      - Return ranked results with file paths and code snippets
+    priority: P0
+    dependencies:
+      - mcp-context-state
+
+  - name: mcp-server
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/mcp/mod.rs:
+      - pub mod tools; pub mod state; pub mod indexer; pub mod searcher;
+      - Implement #[tool_router] for ContextState
+      - Wire up all four tools
+      - Handle errors gracefully with proper MCP error responses
+    priority: P0
+    dependencies:
+      - mcp-tools-spec
+      - mcp-indexer
+      - mcp-searcher
+
+  # === MAIN ENTRY POINT (P0) ===
+  - name: main-rs
+    prompt: |
+      Write /Users/kearm/RClaude-Context/src/main.rs:
+      - Initialize tracing
+      - Load config from environment
+      - Create ContextState
+      - Create MCP server with rmcp
+      - Serve on stdio transport
+      - Handle graceful shutdown
+      Keep it minimal - just bootstrap and run.
+    priority: P0
+    dependencies:
+      - mcp-server
+
+  # === TESTING (P1) ===
+  - name: test-walker
+    prompt: |
+      Write /Users/kearm/RClaude-Context/tests/walker_test.rs:
+      - Test file discovery with various extensions
+      - Test .gitignore respect
+      - Test ignore patterns
+      - Use a temp directory with sample files
+    priority: P1
+    dependencies:
+      - walker-implementation
+
+  - name: test-splitter
+    prompt: |
+      Write /Users/kearm/RClaude-Context/tests/splitter_test.rs:
+      - Test Python function extraction
+      - Test JavaScript/TypeScript class extraction
+      - Test Rust impl block extraction
+      - Test chunk refinement for large files
+      - Include sample code snippets
+    priority: P1
+    dependencies:
+      - splitter-mod
+
+  - name: integration-test
+    prompt: |
+      Write /Users/kearm/RClaude-Context/tests/integration_test.rs:
+      - Full indexing test using a sample codebase
+      - Search test verifying results
+      - Requires running Milvus and embedding server
+      - Mark as #[ignore] by default
+    priority: P1
+    dependencies:
+      - main-rs
+
+  # === DOCUMENTATION (P2) ===
+  - name: readme
+    prompt: |
+      Write /Users/kearm/RClaude-Context/README.md:
+      - Project description: High-performance Rust MCP server for code context
+      - Comparison to JavaScript implementation (parallel vs sequential)
+      - Prerequisites: Milvus, embedding server
+      - Installation: cargo install or build from source
+      - Configuration: environment variables
+      - Usage with Claude Code
+      - Performance benchmarks placeholder
+    priority: P2
+    dependencies:
+      - main-rs
+
+  - name: claude-md
+    prompt: |
+      Write /Users/kearm/RClaude-Context/CLAUDE.md:
+      - Project overview for Claude Code
+      - Architecture: walker -> splitter -> embedder -> milvus
+      - Key files and their purposes
+      - How to run tests
+      - Performance notes
+    priority: P2
+    dependencies:
+      - main-rs

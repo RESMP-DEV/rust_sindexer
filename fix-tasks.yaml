@@ -1,0 +1,52 @@
+tasks:
+  - name: fix-config-default
+    prompt: |
+      Edit /Users/kearm/RClaude-Context/src/config.rs
+      Add embedding_dimension: 1024 to the Default impl.
+      Add EMBEDDING_DIMENSION env var loading in from_env().
+    priority: P0
+
+  - name: fix-milvus-methods
+    prompt: |
+      Edit /Users/kearm/RClaude-Context/src/vectordb/client.rs
+      Add these methods to MilvusClient:
+      - insert_batch(&self, data: &[InsertRow]) -> Result<()> - batch insert
+      - insert_with_embeddings(&self, collection: &str, chunks: Vec<CodeChunk>, embeddings: &[Vec<f32>]) -> Result<()>
+      - drop_collection(&self, name: &str) -> Result<()>
+      Import CodeChunk from crate::types.
+    priority: P0
+
+  - name: fix-embedding-client
+    prompt: |
+      Edit /Users/kearm/RClaude-Context/src/embedding/mod.rs
+      Add a new() method that accepts &Config and creates EmbeddingConfig from it:
+      pub fn from_config(config: &Config) -> Self
+      Return Self not Result<Self>.
+    priority: P0
+
+  - name: fix-mcp-state
+    prompt: |
+      Edit /Users/kearm/RClaude-Context/src/mcp/state.rs
+      Fix constructor to properly initialize:
+      - EmbeddingClient using from_config or with_defaults
+      - MilvusClient using config.milvus_url
+      Remove ? operators where not needed.
+      Fix SearchHit usage - it doesn't have a chunk field, construct CodeChunk from fields.
+    priority: P0
+
+  - name: fix-mcp-indexer
+    prompt: |
+      Edit /Users/kearm/RClaude-Context/src/mcp/indexer.rs
+      Fix method calls:
+      - Use insert() instead of insert_batch()
+      - Add type annotations where needed
+      - Fix walker.walk() to return proper type
+    priority: P0
+
+  - name: fix-mcp-tools
+    prompt: |
+      Read /Users/kearm/RClaude-Context/src/mcp/tools.rs
+      Fix the rmcp tool_router macro usage.
+      Check rmcp 0.12 documentation for correct #[tool] and #[tool_router] patterns.
+      Ensure handlers return correct rmcp types.
+    priority: P0
