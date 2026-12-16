@@ -206,30 +206,17 @@ pub fn collection_name_from_path(path: &Path) -> String {
 
 /// Normalizes a path for collection identity: `Components` collapses
 /// duplicate and trailing separators so `/a/b/` and `/a/b` hash to the same
-/// collection. The root path `/` keeps its single `RootDir` component.
+/// collection, and drops `.` segments. Parent components (`..`) are kept
+/// unresolved: a symlinked directory followed by `..` resolves differently on
+/// disk than a lexically folded path, so folding here would alias distinct
+/// checkouts. The root path `/` keeps its single `RootDir` component.
 pub(crate) fn normalize_collection_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
-    let mut normal_depth = 0usize;
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if normal_depth > 0 {
-                    normalized.pop();
-                    normal_depth -= 1;
-                } else {
-                    // Preserve leading parents: a relative path may not
-                    // consume a parent it does not own.
-                    normalized.push("..");
-                }
-            }
             component => {
                 normalized.push(component.as_os_str());
-                if matches!(component, std::path::Component::Normal(_)) {
-                    normal_depth += 1;
-                } else {
-                    normal_depth = 0;
-                }
             }
         }
     }
@@ -249,7 +236,8 @@ fn scoped_collection_identity(
         .unwrap_or_else(|_| normalize_collection_path(path));
     let root = Path::new(root)
         .canonicalize()
-        .unwrap_or_else(|_| Path::new(root).to_path_buf());
+        .map(|canonical| normalize_collection_path(&canonical))
+        .unwrap_or_else(|_| normalize_collection_path(Path::new(root)));
     let relative = path.strip_prefix(root).ok()?;
 
     if relative.as_os_str().is_empty() {
@@ -532,25 +520,25 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_collection_path_collapses_dots_and_trailing_slash() {
+    fn test_normalize_collection_path_strips_separators_and_curdir() {
         assert_eq!(
             normalize_collection_path(Path::new("/tmp/toolbelt/")),
             normalize_collection_path(Path::new("/tmp/./toolbelt"))
         );
-        assert_eq!(
-            normalize_collection_path(Path::new("/tmp/a/../toolbelt")),
-            normalize_collection_path(Path::new("/tmp/toolbelt"))
-        );
         assert_ne!(
             normalize_collection_path(Path::new("/tmp/a/../toolbelt")),
-            normalize_collection_path(Path::new("/tmp/toolbelt/other"))
+            normalize_collection_path(Path::new("/tmp/toolbelt"))
         );
     }
 
     #[test]
-    fn test_normalize_collection_path_keeps_leading_parent_components() {
-        // A relative path may not consume a parent it does not own; this must
-        // not collapse to `other`.
+    fn test_normalize_collection_path_preserves_parent_components() {
+        // `..` must stay unresolved: a symlinked directory followed by `..`
+        // resolves differently on disk than a lexically folded path.
+        assert_eq!(
+            normalize_collection_path(Path::new("/tmp/base/symlink/../repo")),
+            Path::new("/tmp/base/symlink/../repo")
+        );
         assert_eq!(
             normalize_collection_path(Path::new("../other")),
             Path::new("../other")
@@ -561,7 +549,35 @@ mod tests {
         );
         assert_eq!(
             normalize_collection_path(Path::new("a/../other")),
-            Path::new("other")
+            Path::new("a/../other")
+        );
+    }
+
+    #[test]
+    fn test_scoped_identity_normalizes_nonexistent_root() {
+        let base = std::env::temp_dir().join(format!("sindexer-scoped-{}", uuid::Uuid::new_v4()));
+        let root = base.join("root");
+        let codebase = base.join("root").join("repo");
+        assert!(!root.exists());
+
+        let root_with_duplicate_separator = format!("{}//", root.display());
+        assert_eq!(
+            scoped_collection_identity(
+                &codebase,
+                Some("shared"),
+                Some(&root_with_duplicate_separator)
+            ),
+            Some("shared/repo".to_string())
+        );
+
+        let root_with_trailing_separator = format!("{}/", root.display());
+        assert_eq!(
+            scoped_collection_identity(
+                &codebase,
+                Some("shared"),
+                Some(&root_with_trailing_separator)
+            ),
+            Some("shared/repo".to_string())
         );
     }
 }

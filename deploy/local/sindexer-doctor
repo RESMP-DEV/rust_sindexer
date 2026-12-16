@@ -128,11 +128,12 @@ REPOS=(
 	"$HOME/agent-grounding"
 	"$HOME/arbiter"
 )
-# Fleet discovery prefers the machine-readable index target manifest, then
-# falls back to the hand-maintained grounding tree. The tree is parsed only in
-# its own-org and other sections; every candidate must be an existing
-# directory. A non-absolute path is counted in tree_unparsed so it degrades
-# the doctor instead of silently hiding a checkout.
+# Fleet discovery reads the machine-readable index target manifest and the
+# hand-maintained grounding tree, then merges and deduplicates them. The tree
+# is parsed only in its own-org and other sections; every discovered absolute
+# candidate must be an existing directory. A non-absolute or missing path is
+# counted in tree_unparsed so it degrades the doctor instead of silently
+# hiding a checkout.
 TARGETS_JSON="$HOME/agent-grounding/grounding/index-targets.json"
 TREE="$HOME/agent-grounding/grounding/tree.md"
 tree_unparsed=0
@@ -144,6 +145,17 @@ trim() {
 	value="${value#"${value%%[![:space:]]*}"}"
 	value="${value%"${value##*[![:space:]]}"}"
 	printf '%s' "$value"
+}
+
+is_markdown_separator() { # $1 = table row -> 0 when only pipes, spaces, colons and dashes
+	local line stripped
+	line=$(trim "$1")
+	case "$line" in
+	\|*\|) ;;
+	*) return 1 ;;
+	esac
+	stripped=$(printf '%s' "$line" | tr -d '[:space:]:|-')
+	[ -z "$stripped" ]
 }
 
 add_repo() { # $1 = candidate path
@@ -160,7 +172,11 @@ add_repo() { # $1 = candidate path
 	esac
 	case "$candidate" in
 	/*)
-		[ -d "$candidate" ] || return 0
+		if [ ! -d "$candidate" ]; then
+			tree_unparsed=$((tree_unparsed + 1))
+			printf 'sindexer-doctor: discovery candidate does not exist: %s\n' "$candidate" >&2
+			return 0
+		fi
 		for existing in ${REPOS[@]+"${REPOS[@]}"}; do
 			[ "$existing" = "$candidate" ] && return 0
 		done
@@ -182,64 +198,66 @@ if [ -f "$TARGETS_JSON" ]; then
 		discovery_invalid=1
 		printf 'sindexer-doctor: invalid index-targets.json; falling back to tree.md\n' >&2
 	else
+		target_count=0
 		if [ -n "$targets" ]; then
 			while IFS= read -r target || [ -n "$target" ]; do
 				add_repo "$target"
+				target_count=$((target_count + 1))
 			done <<<"$targets"
+		fi
+		if [ "$target_count" -eq 0 ]; then
+			printf 'sindexer-doctor: index-targets.json listed no targets; using tree.md\n' >&2
 		fi
 	fi
 else
 	discovery_invalid=0
 fi
 
-if [ ! -f "$TARGETS_JSON" ] || [ "$discovery_invalid" -eq 1 ]; then
-	if [ -f "$TREE" ]; then
-		section=""
-		while IFS= read -r line || [ -n "$line" ]; do
-			line="${line%$'\r'}"
+if [ -f "$TREE" ]; then
+	section=""
+	while IFS= read -r line || [ -n "$line" ]; do
+		line="${line%$'\r'}"
+		case "$line" in
+		'### '*) section="${line#"### "}" ;;
+		'## '*) section="" ;;
+		esac
+		case "$section" in
+		own-org | other) ;;
+		*) continue ;;
+		esac
+		case "$line" in
+		'- '*)
 			case "$line" in
-			'### '*) section="${line#"### "}" ;;
-			'## '*) section="" ;;
-			esac
-			case "$section" in
-			own-org | other) ;;
-			*) continue ;;
-			esac
-			case "$line" in
-			'- '*)
-				case "$line" in
-				*' — '*)
-					candidate=${line#* — }
-					candidate=${candidate%% — *}
-					add_repo "$candidate"
-					;;
-				*/*)
-					# A repository-looking bullet whose delimiter drifted is
-					# not evidence that the checkout is absent.
-					tree_unparsed=$((tree_unparsed + 1))
-					;;
-				esac
+			*' — '*)
+				candidate=${line#* — }
+				candidate=${candidate%% — *}
+				add_repo "$candidate"
 				;;
-			'|'*)
-				case "$line" in
-				*---*) continue ;;
-				esac
-				IFS='|' read -r -a cells <<<"$line"
-				candidate=""
-				for cell in ${cells[@]+"${cells[@]}"}; do
-					cell=$(trim "$cell")
-					case "$cell" in
-					/* | ~/* | ./* | ../*)
-						candidate="$cell"
-						break
-						;;
-					esac
-				done
-				[ -n "$candidate" ] && add_repo "$candidate"
+			*/*)
+				# A repository-looking bullet whose delimiter drifted is
+				# not evidence that the checkout is absent.
+				tree_unparsed=$((tree_unparsed + 1))
 				;;
 			esac
-		done <"$TREE"
-	fi
+			;;
+		'|'*)
+			is_markdown_separator "$line" && continue
+			IFS='|' read -r -a cells <<<"$line"
+			candidate=""
+			for cell in ${cells[@]+"${cells[@]}"}; do
+				cell=$(trim "$cell")
+				# shellcheck disable=SC2088  # literal tilde prefix, not an expansion
+				case "$cell" in
+				/* | '~/'* | ./* | ../*)
+					candidate="$cell"
+					break
+					;;
+				esac
+			done
+			[ -n "$candidate" ] && add_repo "$candidate"
+			;;
+		esac
+	done <"$TREE"
 fi
 # More expected repositories may be declared on this machine, one absolute
 # path per line, so adopting a repository needs no change here. Surrounding
@@ -800,7 +818,7 @@ case "$MODE" in
       "embed 1236:    \(.embedding_endpoint.ok // false) host=\(.embedding_endpoint.host // "-") dim=\(.embedding_endpoint.dimension // "-") latency=\(.embedding_endpoint.latency_ms // "-")ms",
       "milvus:        \(.milvus.ok // false) collections=\(.milvus.n // "-") rows=\(.milvus.rows // "-") container=\(.milvus_container.state // "-")",
       "freshness:     stale=\(.freshness.stale) verified=\(.freshness.verified_current // 0) missing_manifest=\(.freshness.missing_manifest) missing_collection=\(.freshness.missing_collection // 0) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
-      (if (.freshness.tree_unparsed // 0) > 0 then "tree:          \(.freshness.tree_unparsed) owned line(s) in the grounding tree did not parse to an absolute path; those checkouts are invisible until the tree is fixed" else empty end),
+      (if (.freshness.tree_unparsed // 0) > 0 then "tree:          \(.freshness.tree_unparsed) owned line(s) in the grounding tree did not resolve to an existing checkout; those checkouts are invisible until the tree is fixed" else empty end),
       (if (.freshness.unindexed_count // 0) > 0 then "unindexed:     \(.freshness.unindexed_count) expected repository or repositories have no usable index; repair before building on them:", (.freshness.unindexed[] | "  \(.repo): \(.reason) -> \(.repair)") else empty end),
       (if (.freshness.missing_collection // 0) > 0 then "missing_cols:  \([.freshness.repos[] | select(.in_milvus == false and .age_days != null) | .repo] | join(", "))" else empty end),
       "lmstudio 1234: dim=\(.lmstudio_fallback.dimension) (fallback)",

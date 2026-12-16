@@ -242,10 +242,11 @@ make_home "$H"
 printf '%s\n%s\n' "$H/repos/indexed" "$H/repos/with space" >"$H/.config/sindexer/expected-repos"
 mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" \
 	"$H/repos/vendored" "$H/repos/tilde/.sindexer" "$H/repos/tabled/.sindexer" \
-	"$H/repos/with space/.sindexer"
+	"$H/repos/api---legacy/.sindexer" "$H/repos/with space/.sindexer"
 printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
 printf '{"collection_name":"c1"}' >"$H/repos/tilde/.sindexer/index-manifest.json"
 printf '{"collection_name":"c1"}' >"$H/repos/tabled/.sindexer/index-manifest.json"
+printf '{"collection_name":"c1"}' >"$H/repos/api---legacy/.sindexer/index-manifest.json"
 printf '{"collection_name":"c1"}' >"$H/repos/with space/.sindexer/index-manifest.json"
 cat >"$H/.local/bin/sindexer" <<'SINDEXER'
 #!/usr/bin/env bash
@@ -267,11 +268,13 @@ chmod +x "$H/.local/bin/sindexer"
 	printf -- '- bare — %s/repos/bare — https://github.com/RESMP-DEV/bare.git\n' "$H"
 	printf -- '- indexed — %s/repos/indexed — git@github.com:RESMP-DEV/indexed.git\n' "$H"
 	printf -- '- malformed - %s/repos/malformed - https://github.com/RESMP-DEV/malformed.git\n' "$H"
+	printf -- '- vanished — %s/repos/vanished — https://github.com/RESMP-DEV/vanished.git\n' "$H"
 	printf -- '- tilde — ~/repos/tilde — git@github.com:RESMP-DEV/tilde.git\n'
 	printf '\n### other\n\n'
 	printf '| repository | path | origin |\n'
 	printf '| --- | --- | --- |\n'
 	printf '| tabled | %s/repos/tabled | local |\n' "$H"
+	printf '| api---legacy | %s/repos/api---legacy | local |\n' "$H"
 	printf '| with space | %s/repos/with space | local |\n' "$H"
 	printf '\n### upstream\n\n'
 	printf -- '- vendored — %s/repos/vendored — https://github.com/RESMP-DEV/vendored.git\n' "$H"
@@ -283,11 +286,12 @@ out=$(doctor "$H" --json); code=$?
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "indexed")] | length')" = "1" ] || fail "a tree-listed indexed repository is not checked exactly once"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "tilde")] | length')" = "1" ] || fail "a tilde-relative tree entry is not checked"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "tabled")] | length')" = "1" ] || fail "a markdown-table tree entry is not checked"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "api---legacy")] | length')" = "1" ] || fail "a repository name containing --- is skipped as a separator row"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "with space")] | length')" = "1" ] || fail "a tree path with spaces is not checked exactly once"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "vendored")] | length')" = "0" ] || fail "an entry outside own-org was added to the fleet"
-[ "$(printf '%s' "$out" | jq -r '.freshness.tree_unparsed')" = "1" ] || fail "a malformed owned line is dropped without being counted"
+[ "$(printf '%s' "$out" | jq -r '.freshness.tree_unparsed')" = "2" ] || fail "a malformed or missing owned line is dropped without being counted"
 case "$(doctor "$H")" in
-*"tree:"*"1 owned line"*) ;;
+*"tree:"*"2 owned line"*) ;;
 *) fail "the human report does not name the unparsed tree line" ;;
 esac
 
@@ -297,15 +301,21 @@ make_home "$H"
 mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/vendored"
 printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
 cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
-{"repositories":[{"path":"$H/repos/indexed"},{"path":"$H/repos/bare"}],
+{"repositories":[{"path":"$H/repos/indexed"},{"path":"$H/repos/bare"},{"path":"$H/repos/not-on-disk"}],
  "metadata":"not a path","unrelated":["/definitely/not/here"]}
 EOF
-printf -- '- vendored — %s/repos/vendored — git@github.com:RESMP-DEV/vendored.git\n' "$H" \
-	>"$H/agent-grounding/grounding/tree.md"
+{
+	printf '### own-org\n\n'
+	printf -- '- vendored — %s/repos/vendored — git@github.com:RESMP-DEV/vendored.git\n' "$H"
+	printf -- '- indexed — %s/repos/indexed — git@github.com:RESMP-DEV/indexed.git\n' "$H"
+} >"$H/agent-grounding/grounding/tree.md"
 out=$(doctor "$H" --json); code=$?
 [ "$code" -eq 1 ] || fail "an index-targets fleet with an unindexed repository exited $code, expected 1"
 [ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repair')" = "sindexer index '$H/repos/bare'" ] || fail "index-targets did not discover its unindexed repository"
-[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "vendored")] | length')" = "0" ] || fail "tree.md was parsed even though index-targets.json was valid"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "vendored")] | length')" = "1" ] || fail "tree.md was not merged with a valid index-targets.json"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "indexed")] | length')" = "1" ] || fail "a checkout named by both discovery sources is not deduplicated"
+[ "$(printf '%s' "$out" | jq -r '.freshness.tree_unparsed')" = "1" ] || fail "a missing index-targets candidate is dropped without being counted"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "'"$H"'/repos/not-on-disk")] | length')" = "0" ] || fail "a missing index-targets candidate was added to the fleet"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "/definitely/not/here")] | length')" = "0" ] || fail "index-targets extraction accepted an unrelated absolute string"
 
 # ... and malformed JSON warns and falls back to tree.md.
@@ -324,6 +334,21 @@ DOCTOR_ERR=""
 [ "$code" -eq 1 ] || fail "a malformed index-targets.json did not degrade the doctor: exit $code"
 [ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repair')" = "sindexer index '$H/repos/bare'" ] || fail "malformed index-targets.json did not fall back to tree.md"
 grep -q 'invalid index-targets.json; falling back to tree.md' "$STUBS/bad-targets.err" || fail "malformed index-targets.json is not reported on stderr"
+
+# ... and a valid manifest with no targets still uses tree.md.
+H="$STUBS/home-empty-targets"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+printf '{"repositories":[]}' >"$H/agent-grounding/grounding/index-targets.json"
+printf '### own-org\n\n- bare — %s/repos/bare — git@github.com:RESMP-DEV/bare.git\n' "$H" \
+	>"$H/agent-grounding/grounding/tree.md"
+DOCTOR_ERR="$STUBS/empty-targets.err"
+out=$(doctor "$H" --json); code=$?
+DOCTOR_ERR=""
+[ "$code" -eq 1 ] || fail "an empty index-targets.json did not fall back to tree.md: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repair')" = "sindexer index '$H/repos/bare'" ] || fail "an empty index-targets.json did not discover its tree repository"
+grep -q 'listed no targets; using tree.md' "$STUBS/empty-targets.err" || fail "an empty index-targets.json is not reported on stderr"
 
 [ -s "$STUBS/curl.calls" ] || fail "the curl stub was never called: an installed command shadows the stubs"
 

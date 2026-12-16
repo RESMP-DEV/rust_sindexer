@@ -392,7 +392,7 @@ async fn perform_search(
         {
             Ok(Ok(Some(hits))) => BackendState::Available(hits),
             Ok(Ok(None)) => BackendState::Disabled,
-            Ok(Err(err)) => BackendState::Failed(anyhow!("failed to search lexical index: {err}")),
+            Ok(Err(err)) => BackendState::Failed(err.context("lexical search failed")),
             Err(err) => BackendState::Failed(anyhow!("failed to join lexical search task: {err}")),
         };
 
@@ -458,14 +458,18 @@ pub(crate) fn combine_backend_hits(
         }
         (BackendState::Available(vector), BackendState::Failed(err)) => {
             eprintln!("warning: lexical index unavailable; using vector results only: {err}");
-            Ok(vector)
+            Ok(fuse_hybrid_hits(query, vector, Vec::new(), options))
         }
         (BackendState::Failed(err), BackendState::Available(lexical)) => {
             eprintln!("warning: vector search unavailable; using lexical results only: {err}");
-            Ok(lexical)
+            Ok(fuse_hybrid_hits(query, Vec::new(), lexical, options))
         }
-        (BackendState::Available(hits), BackendState::Disabled)
-        | (BackendState::Disabled, BackendState::Available(hits)) => Ok(hits),
+        (BackendState::Available(vector), BackendState::Disabled) => {
+            Ok(fuse_hybrid_hits(query, vector, Vec::new(), options))
+        }
+        (BackendState::Disabled, BackendState::Available(lexical)) => {
+            Ok(fuse_hybrid_hits(query, Vec::new(), lexical, options))
+        }
         (BackendState::Failed(vector_err), BackendState::Failed(lexical_err)) => Err(anyhow!(
             "search failed: both vector and lexical backends are unavailable; \
              vector: {vector_err}; lexical: {lexical_err}"
@@ -914,19 +918,23 @@ mod tests {
         parts.iter().map(|part| part.to_string()).collect()
     }
 
-    fn hit(content: &str) -> HybridHit {
+    fn hit_at(content: &str, relative_path: &str, score: f32) -> HybridHit {
         HybridHit {
             chunk: CodeChunk {
                 id: content.to_string(),
                 content: content.to_string(),
                 file_path: "/repo/src/a.rs".into(),
-                relative_path: "src/a.rs".into(),
+                relative_path: relative_path.into(),
                 start_line: 1,
                 end_line: 2,
                 language: "rust".into(),
             },
-            score: 1.0,
+            score,
         }
+    }
+
+    fn hit(content: &str) -> HybridHit {
+        hit_at(content, "src/a.rs", 1.0)
     }
 
     fn options() -> HybridFusionOptions {
@@ -934,6 +942,20 @@ mod tests {
             limit: 10,
             extension_filter: Vec::new(),
         }
+    }
+
+    fn filtered_options() -> HybridFusionOptions {
+        HybridFusionOptions {
+            limit: 1,
+            extension_filter: vec!["rs".to_string()],
+        }
+    }
+
+    fn rust_and_python_hits() -> (HybridHit, HybridHit) {
+        (
+            hit_at("rust", "src/lib.rs", 2.0),
+            hit_at("python", "src/lib.py", 1.0),
+        )
     }
 
     /// IDX-009: a failed lexical reader degrades to vector hits.
@@ -1050,6 +1072,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fused.len(), 2);
+    }
+
+    /// A failed lexical backend still applies the extension filter and limit.
+    #[test]
+    fn lexical_failure_filters_and_limits_vector_hits() {
+        let (rust, python) = rust_and_python_hits();
+        let fused = combine_backend_hits(
+            BackendState::Available(vec![python, rust]),
+            BackendState::Failed(anyhow::anyhow!("index reader locked")),
+            "q",
+            &filtered_options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
+    }
+
+    /// A disabled lexical backend still applies the extension filter and limit.
+    #[test]
+    fn disabled_lexical_filters_and_limits_vector_hits() {
+        let (rust, python) = rust_and_python_hits();
+        let fused = combine_backend_hits(
+            BackendState::Available(vec![python, rust]),
+            BackendState::Disabled,
+            "q",
+            &filtered_options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
+    }
+
+    /// A failed vector backend still applies the extension filter and limit.
+    #[test]
+    fn vector_failure_filters_and_limits_lexical_hits() {
+        let (rust, python) = rust_and_python_hits();
+        let fused = combine_backend_hits(
+            BackendState::Failed(anyhow::anyhow!("collection not found")),
+            BackendState::Available(vec![python, rust]),
+            "q",
+            &filtered_options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
+    }
+
+    /// A disabled vector backend still applies the extension filter and limit.
+    #[test]
+    fn disabled_vector_filters_and_limits_lexical_hits() {
+        let (rust, python) = rust_and_python_hits();
+        let fused = combine_backend_hits(
+            BackendState::Disabled,
+            BackendState::Available(vec![python, rust]),
+            "q",
+            &filtered_options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
     }
 
     /// Unknown flags are usage errors (exit 2).
