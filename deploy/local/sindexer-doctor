@@ -21,8 +21,9 @@
 # not evidence that nothing exists there.
 #
 # The expected fleet is every owned checkout in the agent grounding tree
-# (RESMP-DEV/<repo> under own-org), plus the roots named below that are not
-# owned checkouts. A hand-kept list drifted once and hid a finished trainer.
+# (RESMP-DEV/<repo> under own-org), merged with the machine-readable
+# index-targets.json manifest, plus the roots named below that are not owned
+# checkouts. A hand-kept list drifted once and hid a finished trainer.
 #   sindexer-doctor --watch --repair
 #                              log, then run the bounded self-repair ladder
 #   sindexer-doctor --repair   run the self-repair ladder (human report too)
@@ -30,7 +31,8 @@
 # The repair ladder runs at most once per 30 minutes and only after two
 # consecutive broken or degraded-with-dead-transport readings, and only while
 # Strix is reachable over ssh: (1) kickstart both tunnel launch agents,
-# (2) start sindexer-milvus.service over ssh when Milvus stays dead,
+# (2) bring the sindexer-stack Docker Compose project back up over ssh when
+#     Milvus stays dead,
 # (3) restart sindexer-embed-gpu.service over ssh when the embed endpoint
 # stays dead. Every action appends one auditable JSON line to the watchdog
 # log; two failed ladders escalate to a printed read-only diagnosis command.
@@ -111,7 +113,6 @@ REPOS=(
 	"$HOME/rdma-flash"
 	"$HOME/loc-infra"
 	"$HOME/toolbelt"
-	"$HOME/Archives/projects/AlphaHENG"
 	"$HOME/AV_Harvest"
 	"$HOME/mimo-rl-observer"
 	"$HOME/modelctl"
@@ -125,34 +126,162 @@ REPOS=(
 	# repository is invisible here, which hid a finished LFM-3 retrieval
 	# trainer for a month.
 	"$HOME/AI-Proof-Algo"
-	"$HOME/Archives/projects/tune-env"
-	"$HOME/Archives/projects/lfm25-embedding-trainer"
 	"$HOME/agent-grounding"
 	"$HOME/arbiter"
 )
-# The grounding tree is the authority for which owned checkouts exist: the
-# entries under its own-org heading whose remote is RESMP-DEV/<repo>. The tree
-# is hand-maintained markdown, so a line that does not parse to an absolute
-# path is counted in tree_unparsed and degrades the doctor instead of making
-# that checkout invisible again.
+# Fleet discovery reads the machine-readable index target manifest and the
+# hand-maintained grounding tree, then merges and deduplicates them. The
+# canonical generator (agent-grounding/scripts/collect_index_targets.py) writes
+# the target groups active_primary, archive_projects, archive_retired,
+# reference_upstream and non_git_roots; the legacy repositories/targets arrays
+# remain accepted. Empty or whitespace-only paths make the whole manifest
+# invalid so a malformed entry cannot silently shrink the fleet. The tree is
+# parsed only in its own-org and other sections; every discovered absolute
+# candidate must be an existing directory. A non-absolute or missing path is
+# counted in tree_unparsed so it degrades the doctor instead of silently
+# hiding a checkout.
+TARGETS_JSON="$HOME/agent-grounding/grounding/index-targets.json"
 TREE="$HOME/agent-grounding/grounding/tree.md"
 tree_unparsed=0
+discovery_invalid=0
+
+trim() {
+	local value="$1"
+	value="${value%$'\r'}"
+	value="${value#"${value%%[![:space:]]*}"}"
+	value="${value%"${value##*[![:space:]]}"}"
+	printf '%s' "$value"
+}
+
+is_markdown_separator() { # $1 = table row -> 0 when only pipes, spaces, colons and dashes
+	local line stripped
+	line=$(trim "$1")
+	case "$line" in
+	\|*\|) ;;
+	*) return 1 ;;
+	esac
+	stripped=$(printf '%s' "$line" | tr -d '[:space:]:|-')
+	[ -z "$stripped" ]
+}
+
+add_repo() { # $1 = candidate path
+	local candidate existing
+	candidate=$(trim "$1")
+	# shellcheck disable=SC2088  # literal tilde prefix, not an expansion
+	case "$candidate" in
+	'')
+		return 0
+		;;
+	'~/'*)
+		candidate="$HOME/${candidate:2}"
+		;;
+	esac
+	case "$candidate" in
+	/*)
+		if [ ! -d "$candidate" ]; then
+			tree_unparsed=$((tree_unparsed + 1))
+			printf 'sindexer-doctor: discovery candidate does not exist: %s\n' "$candidate" >&2
+			return 0
+		fi
+		for existing in ${REPOS[@]+"${REPOS[@]}"}; do
+			[ "$existing" = "$candidate" ] && return 0
+		done
+		REPOS+=("$candidate")
+		;;
+	*)
+		tree_unparsed=$((tree_unparsed + 1))
+		;;
+	esac
+}
+
+if [ -f "$TARGETS_JSON" ]; then
+	if ! targets=$(jq -r '
+		def invalid: error("invalid index-targets entry");
+		def target_path:
+			if type == "object" and ((.path | type) == "string") then .path else invalid end
+			| if test("^[[:space:]]*$") then error("empty path") else . end;
+		def target_array($name):
+			(if has($name) then .[$name] else [] end)
+			| if type == "array" then .[] else invalid end
+			| target_path;
+		if type == "array" then
+			.[] | if type == "string" then
+				(if test("^[[:space:]]*$") then error("empty path") else . end)
+			else invalid end
+		elif type == "object" then
+			target_array("repositories"),
+			target_array("targets"),
+			target_array("active_primary"),
+			target_array("archive_projects"),
+			target_array("archive_retired"),
+			target_array("reference_upstream"),
+			target_array("non_git_roots"),
+			(if has("path") then target_path else empty end)
+		else
+			invalid
+		end
+	' "$TARGETS_JSON" 2>/dev/null); then
+		discovery_invalid=1
+		printf 'sindexer-doctor: invalid index-targets.json; falling back to tree.md\n' >&2
+	else
+		target_count=0
+		if [ -n "$targets" ]; then
+			while IFS= read -r target || [ -n "$target" ]; do
+				add_repo "$target"
+				target_count=$((target_count + 1))
+			done <<<"$targets"
+		fi
+		if [ "$target_count" -eq 0 ]; then
+			discovery_invalid=1
+			printf 'sindexer-doctor: index-targets.json listed no targets; using tree.md\n' >&2
+		fi
+	fi
+else
+	discovery_invalid=0
+fi
+
 if [ -f "$TREE" ]; then
 	section=""
 	while IFS= read -r line || [ -n "$line" ]; do
+		line="${line%$'\r'}"
 		case "$line" in
 		'### '*) section="${line#"### "}" ;;
 		'## '*) section="" ;;
-		'- '*'RESMP-DEV/'*)
-			if [ "$section" != "own-org" ]; then
-				continue
-			fi
-			owned=${line#* — }
-			owned=${owned%% — *}
-			case "$owned" in
-			/*) REPOS+=("$owned") ;;
-			*) tree_unparsed=$((tree_unparsed + 1)) ;;
+		esac
+		case "$section" in
+		own-org | other) ;;
+		*) continue ;;
+		esac
+		case "$line" in
+		'- '*)
+			case "$line" in
+			*' — '*)
+				candidate=${line#* — }
+				candidate=${candidate%% — *}
+				add_repo "$candidate"
+				;;
+			*/*)
+				# A repository-looking bullet whose delimiter drifted is
+				# not evidence that the checkout is absent.
+				tree_unparsed=$((tree_unparsed + 1))
+				;;
 			esac
+			;;
+		'|'*)
+			is_markdown_separator "$line" && continue
+			IFS='|' read -r -a cells <<<"$line"
+			candidate=""
+			for cell in ${cells[@]+"${cells[@]}"}; do
+				cell=$(trim "$cell")
+				# shellcheck disable=SC2088  # literal tilde prefix, not an expansion
+				case "$cell" in
+				/* | '~/'* | ./* | ../*)
+					candidate="$cell"
+					break
+					;;
+				esac
+			done
+			[ -n "$candidate" ] && add_repo "$candidate"
 			;;
 		esac
 	done <"$TREE"
@@ -216,10 +345,13 @@ warn() {
 	[ "$STATUS" -lt 1 ] && STATUS=1 || true
 	return 0
 }
+if [ "$discovery_invalid" -eq 1 ]; then
+	warn
+fi
 
 probe_dim() { # $1=url  -> "dim ms" or "error"
 	local r t tmp
-	tmp=$(mktemp /tmp/sdx-dr.XXXXXX) || {
+	tmp=$(mktemp "${TMPDIR:-/tmp}/sdx-dr.XXXXXX") || {
 		echo "error"
 		return
 	}
@@ -392,14 +524,42 @@ if nc -z -w 2 127.0.0.1 19530 2>/dev/null; then
 		j_milvus='"ok":true,"port":true,"detail":"collections query failed"'
 		warn
 	fi
-	mstate=$(launchctl list 2>/dev/null | awk -v a="$MILVUS_AGENT" '$3==a {print $1}')
-	if [[ "$mstate" =~ ^[0-9]+$ ]]; then
-		j_container=$(jq -nc --argjson pid "$mstate" '{state:"tunnel-up",pid:$pid}')
+	# The live backend is the Docker Compose project on Strix, not the retired
+	# local container or a systemd unit. Compose emits one JSON object per line
+	# (`--format json`), so slurp before counting the running services. The
+	# pinned stack is exactly etcd + minio + standalone; all three declare
+	# health checks, and an explicitly unhealthy service never counts even when
+	# its State is still "running".
+	STACK_SERVICES="etcd minio standalone"
+	stack_expected=$(printf '%s\n' "$STACK_SERVICES" | awk '{print NF}')
+	stack_ps=$(timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt \
+		'cd /home/kearm/sindexer-stack && docker compose ps --format json' 2>/dev/null || true)
+	stack_running=$(printf '%s\n' "$stack_ps" |
+		jq -s --arg services "$STACK_SERVICES" '
+			($services | split(" ")) as $required
+			| [.[] | if type == "array" then .[] else . end | objects
+				| select((.State // .state // "") == "running")
+				| select(((.Health // .health // "") == "")
+					or ((.Health // .health // "") == "healthy"))
+				| (.Service // .service // .Name // "") as $name
+				| $required[] as $req
+				| select($req == $name or ($name | endswith("-" + $req)))
+				| $req]
+			| unique
+			| length' \
+		2>/dev/null || echo 0)
+	case "$stack_running" in
+	'' | *[!0-9]*) stack_running=0 ;;
+	esac
+	if [ "$stack_running" -ge "$stack_expected" ]; then
+		j_container=$(jq -nc --argjson running "$stack_running" \
+			'{state:"compose-healthy",host:"strix",project:"sindexer-stack",running:$running}')
 	else
-		# The local container is a retired cold backup; the gold path is the
-		# managed endpoint reported by the milvus check above. Informational
-		# only: a down backup tunnel must not degrade a working search path.
-		j_container=$(jq -nc '{state:"tunnel-down"}')
+		# Informational only: the port probe above already established that
+		# Milvus is answering on 19530, so a degraded Compose service must not
+		# promote a working search path to a degraded doctor.
+		j_container=$(jq -nc --argjson running "$stack_running" \
+			'{state:"compose-degraded",host:"strix",project:"sindexer-stack",running:$running}')
 	fi
 else
 	j_milvus='"ok":false,"detail":"port 19530 closed"'
@@ -485,11 +645,26 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 				;;
 			*)
 				# status is the last run's state, not the index's health:
-				# probe a real search before calling the collection stale.
-				probe=$(timeout 15 "$HOME/.local/bin/sindexer" search "$r" \
-					"index health probe" --limit 1 2>/dev/null \
-					| sed -n 's/.*"count":\([0-9]*\).*/\1/p' | head -1)
-				if [ -n "$probe" ] && [ "$probe" -ge 1 ]; then
+				# probe a real search before calling the collection stale. A
+				# positive count from a single-backend fallback is not proof of
+				# semantic health, so a fallback warning keeps the repository
+				# incomplete instead of silently marking it current.
+				probe_err=$(mktemp "${TMPDIR:-/tmp}/sidx-probe.XXXXXX") || probe_err=""
+				probe_partial=false
+				probe=""
+				if [ -n "$probe_err" ]; then
+					probe=$(timeout 15 "$HOME/.local/bin/sindexer" search "$r" \
+						"index health probe" --limit 1 2>"$probe_err" \
+						| sed -n 's/.*"count":\([0-9]*\).*/\1/p' | head -1)
+					if grep -Eq \
+						'warning: (vector search unavailable|lexical index unavailable)' "$probe_err"; then
+						probe_partial=true
+					fi
+					rm -f "$probe_err"
+				else
+					probe_partial=true
+				fi
+				if [ "$probe_partial" = "false" ] && [ -n "$probe" ] && [ "$probe" -ge 1 ]; then
 					current=true
 					verified_current=$((verified_current + 1))
 				else
@@ -497,7 +672,7 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 					stale=$((stale + 1))
 					incomplete=$((incomplete + 1))
 					unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
-						--arg reason "index manifest exists but a search probe returns no rows" \
+						--arg reason "index manifest exists but a search probe did not confirm complete retrieval" \
 						--arg repair "sindexer update $(shell_quote "$r")" \
 						'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 				fi
@@ -624,13 +799,13 @@ if [ "$REPAIR" -eq 1 ]; then
 				"embed_dim=$ndim,milvus=$mv_port"
 			# (2) only when Strix is reachable and Milvus stays dead.
 			if [ "$mv_port" = "closed" ]; then
-				ssh_cmd='timeout 125 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt "timeout 120 systemctl start sindexer-milvus.service"'
+				ssh_cmd='timeout 125 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt "cd /home/kearm/sindexer-stack && timeout 120 docker compose up -d"'
 				timeout 125 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt \
-					'timeout 120 systemctl start sindexer-milvus.service' >/dev/null 2>&1
+					'cd /home/kearm/sindexer-stack && timeout 120 docker compose up -d' >/dev/null 2>&1
 				rc=$?
 				sleep "$REPAIR_WAIT"
 				mv_port=$(nc -z -w 2 127.0.0.1 19530 >/dev/null 2>&1 && echo open || echo closed)
-				repair_audit "start sindexer-milvus.service" "$ssh_cmd" "$rc" "milvus=$mv_port"
+				repair_audit "docker compose up sindexer-stack" "$ssh_cmd" "$rc" "milvus=$mv_port"
 			fi
 			# (3) only when ssh works and the embed endpoint stays dead.
 			if [ "$embed_dead_now" -eq 1 ]; then
@@ -690,6 +865,7 @@ case "$MODE" in
 	mkdir -p "$(dirname "$LOG")"
 	json >>"$LOG"
 	tail -n 2000 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	json | jq -r '"[\(.ts)] status=\(.status) milvus=\(.milvus.ok // false) container=\(.milvus_container.state // "-") unindexed=\(.freshness.unindexed_count // 0) missing_collection=\(.freshness.missing_collection // 0)"'
 	;;
 *)
 	json | jq -r '
@@ -699,7 +875,7 @@ case "$MODE" in
       "embed 1236:    \(.embedding_endpoint.ok // false) host=\(.embedding_endpoint.host // "-") dim=\(.embedding_endpoint.dimension // "-") latency=\(.embedding_endpoint.latency_ms // "-")ms",
       "milvus:        \(.milvus.ok // false) collections=\(.milvus.n // "-") rows=\(.milvus.rows // "-") container=\(.milvus_container.state // "-")",
       "freshness:     stale=\(.freshness.stale) verified=\(.freshness.verified_current // 0) missing_manifest=\(.freshness.missing_manifest) missing_collection=\(.freshness.missing_collection // 0) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
-      (if (.freshness.tree_unparsed // 0) > 0 then "tree:          \(.freshness.tree_unparsed) owned line(s) in the grounding tree did not parse to an absolute path; those checkouts are invisible until the tree is fixed" else empty end),
+      (if (.freshness.tree_unparsed // 0) > 0 then "tree:          \(.freshness.tree_unparsed) owned line(s) in the grounding tree did not resolve to an existing checkout; those checkouts are invisible until the tree is fixed" else empty end),
       (if (.freshness.unindexed_count // 0) > 0 then "unindexed:     \(.freshness.unindexed_count) expected repository or repositories have no usable index; repair before building on them:", (.freshness.unindexed[] | "  \(.repo): \(.reason) -> \(.repair)") else empty end),
       (if (.freshness.missing_collection // 0) > 0 then "missing_cols:  \([.freshness.repos[] | select(.in_milvus == false and .age_days != null) | .repo] | join(", "))" else empty end),
       "lmstudio 1234: dim=\(.lmstudio_fallback.dimension) (fallback)",

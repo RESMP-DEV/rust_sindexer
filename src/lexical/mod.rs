@@ -278,6 +278,7 @@ fn content_field_options() -> TextOptions {
 }
 
 fn cache_dir_for(path: &Path) -> Result<PathBuf> {
+    let path = crate::vectordb::normalize_collection_path(path);
     let mut hasher = Sha256::new();
     hasher.update(path.to_string_lossy().as_bytes());
     let digest = hex::encode(hasher.finalize());
@@ -299,6 +300,26 @@ fn home_cache_dir() -> Result<PathBuf> {
 
 fn metadata_exists(index_path: &Path) -> bool {
     index_path.join("meta.json").exists()
+}
+
+#[cfg(test)]
+mod cache_path_tests {
+    use super::cache_dir_for;
+    use std::path::Path;
+
+    #[test]
+    fn trailing_slash_maps_to_the_same_cache_directory() {
+        // Compare the digest directory, not the absolute cache root: parallel
+        // tests may replace XDG_CACHE_HOME between the two calls.
+        assert_eq!(
+            cache_dir_for(Path::new("/tmp/toolbelt"))
+                .unwrap()
+                .file_name(),
+            cache_dir_for(Path::new("/tmp/toolbelt/"))
+                .unwrap()
+                .file_name()
+        );
+    }
 }
 
 #[cfg(test)]

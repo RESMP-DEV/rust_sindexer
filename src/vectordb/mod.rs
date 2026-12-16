@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::vectordb::client::milvus_id_for_chunk_id;
 use std::borrow::Cow;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
 const COLLECTION_IDENTITY_ENV: &str = "SINDEXER_COLLECTION_IDENTITY";
@@ -197,10 +197,60 @@ fn build_relative_path_milvus_filter(relative_paths: &[String]) -> String {
 /// their path relative to the configured root so separate projects cannot
 /// alias the root collection or one another.
 pub fn collection_name_from_path(path: &Path) -> String {
+    let path = &normalize_collection_path(path);
     let identity = env::var(COLLECTION_IDENTITY_ENV).ok();
     let root = env::var(COLLECTION_ROOT_ENV).ok();
     let identity = scoped_collection_identity(path, identity.as_deref(), root.as_deref());
     collection_name_from_path_with_identity(path, identity.as_deref())
+}
+
+/// Normalizes a path for collection identity: `Components` collapses
+/// duplicate and trailing separators so `/a/b/` and `/a/b` hash to the same
+/// collection, and drops `.` segments. Parent components (`..`) are kept
+/// unresolved: a symlinked directory followed by `..` resolves differently on
+/// disk than a lexically folded path, so folding here would alias distinct
+/// checkouts. The one exception is an anchored path with no normal component
+/// to consume: `/..` is `/`, so leading parents are dropped there just as the
+/// filesystem does. Relative paths keep their leading `..`.
+pub(crate) fn normalize_collection_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut anchored = false;
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir => {
+                anchored = true;
+                has_normal = false;
+                normalized.push(component.as_os_str());
+            }
+            std::path::Component::Prefix(prefix) => {
+                // A bare drive prefix (`C:`) is drive-relative: it does not
+                // consume a leading `..`. Verbatim prefixes (`\\?\C:\`) carry
+                // their own root, so they are anchored.
+                anchored = prefix.kind().is_verbatim();
+                has_normal = false;
+                normalized.push(prefix.as_os_str());
+            }
+            std::path::Component::ParentDir => {
+                // A parent above an anchored root has nowhere to go. Once a
+                // normal component has been seen, `..` stays unresolved: that
+                // component may be a symlink, so folding it here would select
+                // a different checkout than the filesystem resolves.
+                if anchored && !has_normal {
+                    continue;
+                }
+                normalized.push(component.as_os_str());
+            }
+            component => {
+                normalized.push(component.as_os_str());
+                if matches!(component, std::path::Component::Normal(_)) {
+                    has_normal = true;
+                }
+            }
+        }
+    }
+    normalized
 }
 
 fn scoped_collection_identity(
@@ -210,10 +260,14 @@ fn scoped_collection_identity(
 ) -> Option<String> {
     let identity = identity.and_then(non_empty_trimmed)?;
     let root = root.and_then(non_empty_trimmed)?;
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = path
+        .canonicalize()
+        .map(|canonical| normalize_collection_path(&canonical))
+        .unwrap_or_else(|_| normalize_collection_path(path));
     let root = Path::new(root)
         .canonicalize()
-        .unwrap_or_else(|_| Path::new(root).to_path_buf());
+        .map(|canonical| normalize_collection_path(&canonical))
+        .unwrap_or_else(|_| normalize_collection_path(Path::new(root)));
     let relative = path.strip_prefix(root).ok()?;
 
     if relative.as_os_str().is_empty() {
@@ -298,6 +352,64 @@ fn identity_prefix(identity: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// IDX-008: trailing separators must not change the collection name.
+    #[test]
+    fn trailing_slash_paths_share_collection_identity() {
+        assert_eq!(
+            collection_name_from_path(Path::new("/tmp/toolbelt")),
+            collection_name_from_path(Path::new("/tmp/toolbelt/"))
+        );
+        assert_eq!(
+            collection_name_from_path(Path::new("/tmp/a//b///")),
+            collection_name_from_path(Path::new("/tmp/a/b"))
+        );
+        // Root edge case: `/` normalizes to itself, never to an empty path.
+        assert_eq!(
+            collection_name_from_path(Path::new("/")),
+            collection_name_from_path(Path::new("//"))
+        );
+        assert_eq!(
+            collection_name_from_path(Path::new("//")),
+            collection_name_from_path(Path::new("/"))
+        );
+    }
+
+    /// IDX-008: the scoped identity mode normalizes trailing slashes on the
+    /// repo root and on the configured root.
+    #[test]
+    fn scoped_identity_ignores_trailing_slashes() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("fleet")).unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let fleet = root.join("fleet");
+        let root_str = root.to_str().unwrap().to_string();
+        let fleet_str = fleet.to_str().unwrap().to_string();
+        assert_eq!(
+            scoped_collection_identity(
+                Path::new(&format!("{fleet_str}/")),
+                Some("shared"),
+                Some(&root_str)
+            ),
+            Some("shared/fleet".to_string())
+        );
+        assert_eq!(
+            scoped_collection_identity(
+                Path::new(&fleet_str),
+                Some("shared"),
+                Some(&format!("{root_str}/"))
+            ),
+            Some("shared/fleet".to_string())
+        );
+        assert_eq!(
+            scoped_collection_identity(
+                Path::new(&format!("{root_str}/")),
+                Some("shared"),
+                Some(&root_str)
+            ),
+            Some("shared".to_string())
+        );
+    }
 
     #[tokio::test]
     async fn local_delete_by_ids_matches_insert_primary_keys() {
@@ -435,5 +547,103 @@ mod tests {
         let name2 = collection_name_from_path_with_identity(&path2, Some(""));
 
         assert_ne!(name1, name2);
+    }
+
+    #[test]
+    fn test_normalize_collection_path_strips_separators_and_curdir() {
+        assert_eq!(
+            normalize_collection_path(Path::new("/tmp/toolbelt/")),
+            normalize_collection_path(Path::new("/tmp/./toolbelt"))
+        );
+        assert_ne!(
+            normalize_collection_path(Path::new("/tmp/a/../toolbelt")),
+            normalize_collection_path(Path::new("/tmp/toolbelt"))
+        );
+    }
+
+    #[test]
+    fn test_normalize_collection_path_preserves_parent_components() {
+        // `..` must stay unresolved: a symlinked directory followed by `..`
+        // resolves differently on disk than a lexically folded path.
+        assert_eq!(
+            normalize_collection_path(Path::new("/tmp/base/symlink/../repo")),
+            Path::new("/tmp/base/symlink/../repo")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("../other")),
+            Path::new("../other")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("../../other")),
+            Path::new("../../other")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("a/../other")),
+            Path::new("a/../other")
+        );
+    }
+
+    #[test]
+    fn test_normalize_collection_path_drops_parents_above_an_anchored_root() {
+        // `/..` cannot climb above `/`, so equivalent spellings must share a
+        // collection. This holds even when a symlink is involved: the root
+        // itself is never a symlink component that `..` could consume.
+        assert_eq!(
+            normalize_collection_path(Path::new("/../foo")),
+            Path::new("/foo")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("/../../foo")),
+            Path::new("/foo")
+        );
+        // After a normal component the parent stays unresolved, because that
+        // component may be a symlink.
+        assert_eq!(
+            normalize_collection_path(Path::new("/a/../../foo")),
+            Path::new("/a/../../foo")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_normalize_collection_path_keeps_drive_relative_parents() {
+        // `C:..\foo` is drive-relative and must keep `..`; a verbatim disk
+        // prefix includes its root, so a parent above it has nowhere to go.
+        assert_eq!(
+            normalize_collection_path(Path::new("C:..\\foo")),
+            Path::new("C:..\\foo")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new(r"\\?\C:\..\foo")),
+            Path::new(r"\\?\C:\foo")
+        );
+    }
+
+    #[test]
+    fn test_scoped_identity_normalizes_nonexistent_root() {
+        let base = std::env::temp_dir().join(format!("sindexer-scoped-{}", uuid::Uuid::new_v4()));
+        let root = base.join("root");
+        let codebase = base.join("root").join("repo");
+        assert!(!root.exists());
+
+        let root_with_duplicate_separator = format!("{}//", root.display());
+        assert_eq!(
+            scoped_collection_identity(
+                &codebase,
+                Some("shared"),
+                Some(&root_with_duplicate_separator)
+            ),
+            Some("shared/repo".to_string())
+        );
+
+        let root_with_trailing_separator = format!("{}/", root.display());
+        assert_eq!(
+            scoped_collection_identity(
+                &codebase,
+                Some("shared"),
+                Some(&root_with_trailing_separator)
+            ),
+            Some("shared/repo".to_string())
+        );
     }
 }
