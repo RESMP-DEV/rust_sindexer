@@ -37,7 +37,11 @@ mk_stub ssh 'case "$*" in
 		printf "%s\\n" "{\"Service\":\"etcd\",\"State\":\"running\"}"
 	fi
 	if [ -z "${COMPOSE_OMIT_STANDALONE:-}" ]; then
-		printf "%s\\n" "{\"Service\":\"standalone\",\"State\":\"running\"}"
+		if [ -n "${COMPOSE_PREFIXED_STANDALONE_NAME:-}" ]; then
+			printf "%s\\n" "{\"Name\":\"sindexer-stack-standalone\",\"State\":\"running\"}"
+		else
+			printf "%s\\n" "{\"Service\":\"standalone\",\"State\":\"running\"}"
+		fi
 	fi
 	;;
 esac
@@ -488,6 +492,12 @@ out=$(COMPOSE_DUPLICATE_ETCD=1 COMPOSE_OMIT_STANDALONE=1 doctor "$H" --json); co
 [ "$code" -eq 0 ] || fail "a duplicated Compose service promoted a live Milvus to degraded: exit $code"
 [ "$(printf '%s' "$out" | jq -r '.milvus_container.state')" = "compose-degraded" ] || fail "duplicate etcd plus minio was reported compose-healthy without standalone"
 [ "$(printf '%s' "$out" | jq -r '.milvus_container.running')" = "2" ] || fail "duplicate Compose service objects are not deduplicated"
+
+# A project-prefixed Name without a Service field still matches the required service.
+out=$(COMPOSE_PREFIXED_STANDALONE_NAME=1 doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a prefixed Compose Name caused exit $code"
+[ "$(printf '%s' "$out" | jq -r '.milvus_container.state')" = "compose-healthy" ] || fail "project-prefixed Compose Name failed to match standalone"
+[ "$(printf '%s' "$out" | jq -r '.milvus_container.running')" = "3" ] || fail "project-prefixed Compose Name reported wrong service count"
 
 # --- a search probe answered only by a fallback is not current --------------
 H="$STUBS/home-partial-probe"

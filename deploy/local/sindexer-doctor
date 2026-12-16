@@ -542,8 +542,9 @@ if nc -z -w 2 127.0.0.1 19530 2>/dev/null; then
 				| select(((.Health // .health // "") == "")
 					or ((.Health // .health // "") == "healthy"))
 				| (.Service // .service // .Name // "") as $name
-				| $required[]
-				| select(. == $name or ($name | endswith("-" + .)))]
+				| $required[] as $req
+				| select($req == $name or ($name | endswith("-" + $req)))
+				| $req]
 			| unique
 			| length' \
 		2>/dev/null || echo 0)
