@@ -21,8 +21,9 @@
 # not evidence that nothing exists there.
 #
 # The expected fleet is every owned checkout in the agent grounding tree
-# (RESMP-DEV/<repo> under own-org), plus the roots named below that are not
-# owned checkouts. A hand-kept list drifted once and hid a finished trainer.
+# (RESMP-DEV/<repo> under own-org), merged with the machine-readable
+# index-targets.json manifest, plus the roots named below that are not owned
+# checkouts. A hand-kept list drifted once and hid a finished trainer.
 #   sindexer-doctor --watch --repair
 #                              log, then run the bounded self-repair ladder
 #   sindexer-doctor --repair   run the self-repair ladder (human report too)
@@ -129,8 +130,13 @@ REPOS=(
 	"$HOME/arbiter"
 )
 # Fleet discovery reads the machine-readable index target manifest and the
-# hand-maintained grounding tree, then merges and deduplicates them. The tree
-# is parsed only in its own-org and other sections; every discovered absolute
+# hand-maintained grounding tree, then merges and deduplicates them. The
+# canonical generator (agent-grounding/scripts/collect_index_targets.py) writes
+# the target groups active_primary, archive_projects, archive_retired,
+# reference_upstream and non_git_roots; the legacy repositories/targets arrays
+# remain accepted. Empty or whitespace-only paths make the whole manifest
+# invalid so a malformed entry cannot silently shrink the fleet. The tree is
+# parsed only in its own-org and other sections; every discovered absolute
 # candidate must be an existing directory. A non-absolute or missing path is
 # counted in tree_unparsed so it degrades the doctor instead of silently
 # hiding a checkout.
@@ -190,10 +196,30 @@ add_repo() { # $1 = candidate path
 
 if [ -f "$TARGETS_JSON" ]; then
 	if ! targets=$(jq -r '
-		(.repositories?[]?.path? // empty),
-		(.targets?[]?.path? // empty),
-		(if type == "array" then .[] | select(type == "string") else empty end),
-		(if type == "object" and (.path | type) == "string" then .path else empty end)
+		def invalid: error("invalid index-targets entry");
+		def target_path:
+			if type == "object" and ((.path | type) == "string") then .path else invalid end
+			| if test("^[[:space:]]*$") then error("empty path") else . end;
+		def target_array($name):
+			(if has($name) then .[$name] else [] end)
+			| if type == "array" then .[] else invalid end
+			| target_path;
+		if type == "array" then
+			.[] | if type == "string" then
+				(if test("^[[:space:]]*$") then error("empty path") else . end)
+			else invalid end
+		elif type == "object" then
+			target_array("repositories"),
+			target_array("targets"),
+			target_array("active_primary"),
+			target_array("archive_projects"),
+			target_array("archive_retired"),
+			target_array("reference_upstream"),
+			target_array("non_git_roots"),
+			(if has("path") then target_path else empty end)
+		else
+			invalid
+		end
 	' "$TARGETS_JSON" 2>/dev/null); then
 		discovery_invalid=1
 		printf 'sindexer-doctor: invalid index-targets.json; falling back to tree.md\n' >&2
@@ -206,6 +232,7 @@ if [ -f "$TARGETS_JSON" ]; then
 			done <<<"$targets"
 		fi
 		if [ "$target_count" -eq 0 ]; then
+			discovery_invalid=1
 			printf 'sindexer-doctor: index-targets.json listed no targets; using tree.md\n' >&2
 		fi
 	fi
@@ -499,25 +526,39 @@ if nc -z -w 2 127.0.0.1 19530 2>/dev/null; then
 	fi
 	# The live backend is the Docker Compose project on Strix, not the retired
 	# local container or a systemd unit. Compose emits one JSON object per line
-	# (`--format json`), so slurp before counting the running services.
+	# (`--format json`), so slurp before counting the running services. The
+	# pinned stack is exactly etcd + minio + standalone; all three declare
+	# health checks, and an explicitly unhealthy service never counts even when
+	# its State is still "running".
+	STACK_SERVICES="etcd minio standalone"
+	stack_expected=$(printf '%s\n' "$STACK_SERVICES" | awk '{print NF}')
 	stack_ps=$(timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=5 strix-zt \
 		'cd /home/kearm/sindexer-stack && docker compose ps --format json' 2>/dev/null || true)
 	stack_running=$(printf '%s\n' "$stack_ps" |
-		jq -s '[.[] | if type == "array" then .[] else . end | objects
-			| select((.State // .state // "") == "running"
-				and ((((.Service // .service // .Name // "") | test("standalone|etcd")) | not)
-					or ((.Health // .health // "") == "" or (.Health // .health // "") == "healthy")))] | length' \
+		jq -s --arg services "$STACK_SERVICES" '
+			($services | split(" ")) as $required
+			| [.[] | if type == "array" then .[] else . end | objects
+				| select((.State // .state // "") == "running")
+				| select(((.Health // .health // "") == "")
+					or ((.Health // .health // "") == "healthy"))
+				| (.Service // .service // .Name // "") as $name
+				| $required[]
+				| select(. == $name or ($name | endswith("-" + .)))]
+			| unique
+			| length' \
 		2>/dev/null || echo 0)
 	case "$stack_running" in
 	'' | *[!0-9]*) stack_running=0 ;;
 	esac
-	if [ "$stack_running" -ge 3 ]; then
+	if [ "$stack_running" -ge "$stack_expected" ]; then
 		j_container=$(jq -nc --argjson running "$stack_running" \
 			'{state:"compose-healthy",host:"strix",project:"sindexer-stack",running:$running}')
 	else
+		# Informational only: the port probe above already established that
+		# Milvus is answering on 19530, so a degraded Compose service must not
+		# promote a working search path to a degraded doctor.
 		j_container=$(jq -nc --argjson running "$stack_running" \
 			'{state:"compose-degraded",host:"strix",project:"sindexer-stack",running:$running}')
-		warn
 	fi
 else
 	j_milvus='"ok":false,"detail":"port 19530 closed"'
@@ -603,11 +644,26 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 				;;
 			*)
 				# status is the last run's state, not the index's health:
-				# probe a real search before calling the collection stale.
-				probe=$(timeout 15 "$HOME/.local/bin/sindexer" search "$r" \
-					"index health probe" --limit 1 2>/dev/null \
-					| sed -n 's/.*"count":\([0-9]*\).*/\1/p' | head -1)
-				if [ -n "$probe" ] && [ "$probe" -ge 1 ]; then
+				# probe a real search before calling the collection stale. A
+				# positive count from a single-backend fallback is not proof of
+				# semantic health, so a fallback warning keeps the repository
+				# incomplete instead of silently marking it current.
+				probe_err=$(mktemp "${TMPDIR:-/tmp}/sidx-probe.XXXXXX") || probe_err=""
+				probe_partial=false
+				probe=""
+				if [ -n "$probe_err" ]; then
+					probe=$(timeout 15 "$HOME/.local/bin/sindexer" search "$r" \
+						"index health probe" --limit 1 2>"$probe_err" \
+						| sed -n 's/.*"count":\([0-9]*\).*/\1/p' | head -1)
+					if grep -Eq \
+						'warning: (vector search unavailable|lexical index unavailable)' "$probe_err"; then
+						probe_partial=true
+					fi
+					rm -f "$probe_err"
+				else
+					probe_partial=true
+				fi
+				if [ "$probe_partial" = "false" ] && [ -n "$probe" ] && [ "$probe" -ge 1 ]; then
 					current=true
 					verified_current=$((verified_current + 1))
 				else
@@ -615,7 +671,7 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 					stale=$((stale + 1))
 					incomplete=$((incomplete + 1))
 					unindexed_lines="${unindexed_lines}$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
-						--arg reason "index manifest exists but a search probe returns no rows" \
+						--arg reason "index manifest exists but a search probe did not confirm complete retrieval" \
 						--arg repair "sindexer update $(shell_quote "$r")" \
 						'{repo:$repo,path:$path,reason:$reason,repair:$repair}')"$'\n'
 				fi

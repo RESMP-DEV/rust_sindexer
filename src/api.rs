@@ -232,9 +232,7 @@ impl Sindexer {
             Ok(Ok(Some(hits))) => BackendState::Available(hits),
             Ok(Ok(None)) => BackendState::Disabled,
             Ok(Err(err)) => BackendState::Failed(err.context("lexical search failed")),
-            Err(err) => {
-                BackendState::Failed(anyhow::anyhow!("lexical search task panicked: {err}"))
-            }
+            Err(err) => BackendState::Failed(anyhow::anyhow!("lexical search task failed: {err}")),
         };
 
         debug!(

@@ -101,4 +101,5 @@ launchctl disable gui/$(id -u)/dev.resmp.sindexer-b550-embed-tunnel 2>/dev/null 
    code 0 and the Mac `sindexer collections` sees the same collections
    through the milvus tunnel.
 8. `sindexer-doctor --json` reports `milvus.ok: true` and
-   `milvus_container.state: tunnel-up`.
+   `milvus_container.state: compose-healthy` (the pinned etcd, minio and
+   standalone services are running and healthy).

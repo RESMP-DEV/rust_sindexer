@@ -32,8 +32,13 @@ mk_stub nc "exit 0"
 mk_stub ssh 'case "$*" in
 *"docker compose ps"*)
 	printf "%s\\n" "{\"Service\":\"etcd\",\"State\":\"running\"}" \
-		"{\"Service\":\"minio\",\"State\":\"running\"}" \
-		"{\"Service\":\"standalone\",\"State\":\"running\"}"
+		"{\"Service\":\"minio\",\"State\":\"running\"${COMPOSE_MINIO_HEALTH:+,\"Health\":\"${COMPOSE_MINIO_HEALTH}\"}}"
+	if [ -n "${COMPOSE_DUPLICATE_ETCD:-}" ]; then
+		printf "%s\\n" "{\"Service\":\"etcd\",\"State\":\"running\"}"
+	fi
+	if [ -z "${COMPOSE_OMIT_STANDALONE:-}" ]; then
+		printf "%s\\n" "{\"Service\":\"standalone\",\"State\":\"running\"}"
+	fi
 	;;
 esac
 exit 0'
@@ -90,6 +95,22 @@ status)
 		nocollection) printf '{"status":"missing_collection","collection_exists":false}' ;;
 		*) printf '{"status":"failed","collection_exists":false}' ;;
 	esac ;;
+collections) printf '{"collections":[{"name":"c1","row_count":10}]}' ;;
+search) printf '{"count":1,"results":[]}' ;;
+*) exit 0 ;;
+esac
+SINDEXER
+	chmod +x "$h/.local/bin/sindexer"
+}
+
+make_clean_home() { # path: one indexed repository, no unindexed entries
+	local h="$1"
+	mkdir -p "$h/.local/bin" "$h/.config/sindexer" "$h/repos/indexed/.sindexer"
+	printf '{"collection_name":"c1"}' >"$h/repos/indexed/.sindexer/index-manifest.json"
+	cat >"$h/.local/bin/sindexer" <<'SINDEXER'
+#!/usr/bin/env bash
+case "${1:-}" in
+status) printf '{"status":"completed","collection_exists":true}' ;;
 collections) printf '{"collections":[{"name":"c1","row_count":10}]}' ;;
 search) printf '{"count":1,"results":[]}' ;;
 *) exit 0 ;;
@@ -349,6 +370,170 @@ DOCTOR_ERR=""
 [ "$code" -eq 1 ] || fail "an empty index-targets.json did not fall back to tree.md: exit $code"
 [ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repair')" = "sindexer index '$H/repos/bare'" ] || fail "an empty index-targets.json did not discover its tree repository"
 grep -q 'listed no targets; using tree.md' "$STUBS/empty-targets.err" || fail "an empty index-targets.json is not reported on stderr"
+
+# ... and a valid-but-empty manifest is invalid discovery even when the rest
+# of the fleet is healthy, so it cannot silently shrink the fleet.
+H="$STUBS/home-empty-targets-clean"
+make_clean_home "$H"
+mkdir -p "$H/agent-grounding/grounding"
+printf '{}' >"$H/agent-grounding/grounding/index-targets.json"
+DOCTOR_ERR="$STUBS/empty-targets-clean.err"
+out=$(doctor "$H" --json); code=$?
+DOCTOR_ERR=""
+[ "$code" -eq 1 ] || fail "a valid-but-empty index-targets.json did not degrade the doctor: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "degraded" ] || fail "a valid-but-empty index-targets.json is not reported degraded"
+grep -q 'listed no targets' "$STUBS/empty-targets-clean.err" || fail "a valid-but-empty index-targets.json is not reported on stderr"
+
+# ... and malformed entries make the whole manifest invalid instead of being
+# silently dropped while valid entries keep the doctor green.
+H="$STUBS/home-malformed-targets"
+make_clean_home "$H"
+mkdir -p "$H/agent-grounding/grounding"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{"repositories":[{"path":"$H/repos/indexed"},{"path":null},{"path":false},{},{"name":"x"},"plain"],
+ "targets":[123]}
+EOF
+DOCTOR_ERR="$STUBS/malformed-targets.err"
+out=$(doctor "$H" --json); code=$?
+DOCTOR_ERR=""
+[ "$code" -eq 1 ] || fail "malformed index-targets.json entries did not degrade the doctor: exit $code"
+grep -q 'invalid index-targets.json; falling back to tree.md' "$STUBS/malformed-targets.err" || fail "malformed index-targets.json entries are not reported on stderr"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "'"$H"'/repos/indexed")] | length')" = "0" ] || fail "a partially malformed index-targets.json was still used"
+
+# --- the real collect_index_targets.py schema is discovered -----------------
+# The canonical generator writes one array per target group. Every group is
+# part of the expected fleet; a legacy repositories/targets manifest remains
+# accepted so older producers do not silently lose their entries.
+H="$STUBS/home-real-targets"
+make_clean_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/bare" \
+	"$H/repos/upstream/.sindexer" "$H/repos/memory/.sindexer"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+printf '{"collection_name":"c1"}' >"$H/repos/upstream/.sindexer/index-manifest.json"
+printf '{"collection_name":"c1"}' >"$H/repos/memory/.sindexer/index-manifest.json"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{
+	"generated_at": "2026-12-16T00:00:00+00:00",
+	"home": "$H",
+	"active_primary": [
+		{"name": "indexed", "path": "$H/repos/indexed", "category": "own-org", "scope": "active"}
+	],
+	"archive_projects": [
+		{"name": "bare", "path": "$H/repos/bare", "category": "own-org", "scope": "archive-projects"}
+	],
+	"archive_retired": [],
+	"reference_upstream": [
+		{"name": "upstream", "path": "$H/repos/upstream", "category": "external", "scope": "archive-upstream"}
+	],
+	"non_git_roots": [
+		{"name": "memory", "path": "$H/repos/memory", "kind": "non-git-root", "collection_hint": "sindexer"}
+	]
+}
+EOF
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "a real-schema manifest with an unindexed archive project exited $code, expected 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repair')" = "sindexer index '$H/repos/bare'" ] || fail "the real-schema archive_projects group was not discovered"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "'"$H"'/repos/indexed")] | length')" = "1" ] || fail "the real-schema active_primary group was not discovered"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "'"$H"'/repos/upstream")] | length')" = "1" ] || fail "the real-schema reference_upstream group was not discovered"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "'"$H"'/repos/memory")] | length')" = "1" ] || fail "the real-schema non_git_roots group was not discovered"
+[ "$(printf '%s' "$out" | jq -r '.freshness.tree_unparsed')" = "0" ] || fail "a valid real-schema manifest was counted as unparsed"
+
+# ... and empty or whitespace-only paths invalidate the whole manifest instead
+# of being dropped while the doctor stays green.
+H="$STUBS/home-empty-path-targets"
+make_clean_home "$H"
+mkdir -p "$H/agent-grounding/grounding"
+printf '{"active_primary":[{"path":""},{"path":"   "}]}' \
+	>"$H/agent-grounding/grounding/index-targets.json"
+DOCTOR_ERR="$STUBS/empty-path-targets.err"
+out=$(doctor "$H" --json); code=$?
+DOCTOR_ERR=""
+[ "$code" -eq 1 ] || fail "empty manifest paths did not degrade the doctor: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "degraded" ] || fail "empty manifest paths are not reported degraded"
+grep -q 'invalid index-targets.json; falling back to tree.md' "$STUBS/empty-path-targets.err" || fail "empty manifest paths are not reported on stderr"
+
+# ... and the same holds for a legacy manifest shape.
+H="$STUBS/home-whitespace-legacy-targets"
+make_clean_home "$H"
+mkdir -p "$H/agent-grounding/grounding"
+printf '{"repositories":[{"path":"\t"}]}' >"$H/agent-grounding/grounding/index-targets.json"
+DOCTOR_ERR="$STUBS/whitespace-legacy-targets.err"
+out=$(doctor "$H" --json); code=$?
+DOCTOR_ERR=""
+[ "$code" -eq 1 ] || fail "a whitespace-only legacy manifest path did not degrade the doctor: exit $code"
+grep -q 'invalid index-targets.json; falling back to tree.md' "$STUBS/whitespace-legacy-targets.err" || fail "a whitespace-only legacy manifest path is not reported on stderr"
+
+# --- Compose health: the three pinned services, reported honestly ------------
+H="$STUBS/home-compose"
+make_clean_home "$H"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a healthy Compose stack did not exit 0: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.milvus_container.state')" = "compose-healthy" ] || fail "a healthy Compose stack is not reported compose-healthy"
+
+# An explicitly unhealthy MinIO is not counted as healthy, but the doctor's
+# status stays green because the Milvus port probe already proved search is up.
+out=$(COMPOSE_MINIO_HEALTH=unhealthy doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "an unhealthy MinIO promoted a live Milvus to degraded: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.milvus_container.state')" = "compose-degraded" ] || fail "an unhealthy MinIO is still reported compose-healthy"
+
+# A missing pinned service is reported degraded for the same reason: the
+# Compose verdict is informational once the port probe has succeeded.
+out=$(COMPOSE_OMIT_STANDALONE=1 doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a missing Compose service promoted a live Milvus to degraded: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.milvus_container.state')" = "compose-degraded" ] || fail "a missing Compose service is still reported compose-healthy"
+
+# Duplicate service objects must not stand in for a missing pinned service:
+# etcd twice plus minio is still only two distinct services.
+out=$(COMPOSE_DUPLICATE_ETCD=1 COMPOSE_OMIT_STANDALONE=1 doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a duplicated Compose service promoted a live Milvus to degraded: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.milvus_container.state')" = "compose-degraded" ] || fail "duplicate etcd plus minio was reported compose-healthy without standalone"
+[ "$(printf '%s' "$out" | jq -r '.milvus_container.running')" = "2" ] || fail "duplicate Compose service objects are not deduplicated"
+
+# --- a search probe answered only by a fallback is not current --------------
+H="$STUBS/home-partial-probe"
+make_clean_home "$H"
+printf '%s\n' "$H/repos/indexed" >"$H/.config/sindexer/expected-repos"
+touch -t 202001010000 "$H/repos/indexed/.sindexer/index-manifest.json"
+cat >"$H/.local/bin/sindexer" <<'SINDEXER'
+#!/usr/bin/env bash
+case "${1:-}" in
+status) printf '{"status":"failed","collection_exists":true}' ;;
+collections) printf '{"collections":[{"name":"c1","row_count":10}]}' ;;
+search)
+	printf '{"count":1,"results":[]}\n'
+	printf 'warning: vector search unavailable; using lexical results only: down\n' >&2
+	;;
+*) exit 0 ;;
+esac
+SINDEXER
+chmod +x "$H/.local/bin/sindexer"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "a single-backend search probe was counted as current: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].reason')" = "index manifest exists but a search probe did not confirm complete retrieval" ] || fail "a partial search probe is not reported as incomplete"
+
+# A probe with both search backends dead is incomplete as well; it must not be
+# mistaken for a healthy result just because no fallback warning was printed.
+H="$STUBS/home-both-backends-dead"
+make_clean_home "$H"
+printf '%s\n' "$H/repos/indexed" >"$H/.config/sindexer/expected-repos"
+touch -t 202001010000 "$H/repos/indexed/.sindexer/index-manifest.json"
+cat >"$H/.local/bin/sindexer" <<'SINDEXER'
+#!/usr/bin/env bash
+case "${1:-}" in
+status) printf '{"status":"failed","collection_exists":true}' ;;
+collections) printf '{"collections":[{"name":"c1","row_count":10}]}' ;;
+search)
+	printf 'error: vector search failed\n' >&2
+	printf 'error: lexical search failed\n' >&2
+	exit 1
+	;;
+*) exit 0 ;;
+esac
+SINDEXER
+chmod +x "$H/.local/bin/sindexer"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "a both-backends-dead search probe was counted as current: exit $code"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].reason')" = "index manifest exists but a search probe did not confirm complete retrieval" ] || fail "a both-backends-dead probe is not reported as incomplete"
 
 [ -s "$STUBS/curl.calls" ] || fail "the curl stub was never called: an installed command shadows the stubs"
 

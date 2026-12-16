@@ -75,6 +75,10 @@ after editing it.
   because no list names it. The doctor's REPOS list only names roots that
   are not owned checkouts. More expected repositories can be declared on one
   machine in `~/.config/sindexer/expected-repos`, one absolute path per line.
+  Fleet discovery merges `index-targets.json` with that tree and the
+  declared list, deduplicating paths. A malformed, empty or partially invalid
+  manifest is reported on stderr and degrades the doctor rather than silently
+  shrinking the fleet.
 - An expected repository with no index is a failure: the doctor reports it
   under `unindexed` with its repair (`sindexer index` or `sindexer update`)
   and exits non-zero. `deploy/local/tests/sindexer-doctor-fleet.sh` proves it.

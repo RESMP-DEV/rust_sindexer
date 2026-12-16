@@ -209,14 +209,44 @@ pub fn collection_name_from_path(path: &Path) -> String {
 /// collection, and drops `.` segments. Parent components (`..`) are kept
 /// unresolved: a symlinked directory followed by `..` resolves differently on
 /// disk than a lexically folded path, so folding here would alias distinct
-/// checkouts. The root path `/` keeps its single `RootDir` component.
+/// checkouts. The one exception is an anchored path with no normal component
+/// to consume: `/..` is `/`, so leading parents are dropped there just as the
+/// filesystem does. Relative paths keep their leading `..`.
 pub(crate) fn normalize_collection_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
+    let mut anchored = false;
+    let mut has_normal = false;
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
+            std::path::Component::RootDir => {
+                anchored = true;
+                has_normal = false;
+                normalized.push(component.as_os_str());
+            }
+            std::path::Component::Prefix(prefix) => {
+                // A bare drive prefix (`C:`) is drive-relative: it does not
+                // consume a leading `..`. Verbatim prefixes (`\\?\C:\`) carry
+                // their own root, so they are anchored.
+                anchored = prefix.kind().is_verbatim();
+                has_normal = false;
+                normalized.push(prefix.as_os_str());
+            }
+            std::path::Component::ParentDir => {
+                // A parent above an anchored root has nowhere to go. Once a
+                // normal component has been seen, `..` stays unresolved: that
+                // component may be a symlink, so folding it here would select
+                // a different checkout than the filesystem resolves.
+                if anchored && !has_normal {
+                    continue;
+                }
+                normalized.push(component.as_os_str());
+            }
             component => {
                 normalized.push(component.as_os_str());
+                if matches!(component, std::path::Component::Normal(_)) {
+                    has_normal = true;
+                }
             }
         }
     }
@@ -550,6 +580,42 @@ mod tests {
         assert_eq!(
             normalize_collection_path(Path::new("a/../other")),
             Path::new("a/../other")
+        );
+    }
+
+    #[test]
+    fn test_normalize_collection_path_drops_parents_above_an_anchored_root() {
+        // `/..` cannot climb above `/`, so equivalent spellings must share a
+        // collection. This holds even when a symlink is involved: the root
+        // itself is never a symlink component that `..` could consume.
+        assert_eq!(
+            normalize_collection_path(Path::new("/../foo")),
+            Path::new("/foo")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("/../../foo")),
+            Path::new("/foo")
+        );
+        // After a normal component the parent stays unresolved, because that
+        // component may be a symlink.
+        assert_eq!(
+            normalize_collection_path(Path::new("/a/../../foo")),
+            Path::new("/a/../../foo")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_normalize_collection_path_keeps_drive_relative_parents() {
+        // `C:..\foo` is drive-relative and must keep `..`; a verbatim disk
+        // prefix includes its root, so a parent above it has nowhere to go.
+        assert_eq!(
+            normalize_collection_path(Path::new("C:..\\foo")),
+            Path::new("C:..\\foo")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new(r"\\?\C:\..\foo")),
+            Path::new(r"\\?\C:\foo")
         );
     }
 

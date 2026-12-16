@@ -260,6 +260,7 @@ async fn run_index_codebase(
     let mut stale_relative_paths = Vec::new();
     let mut previous_chunk_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut cached_fingerprints: Option<Vec<FileFingerprint>> = None;
+    let mut rebuild_lexical = false;
 
     if !force {
         match previous_manifest.as_ref() {
@@ -293,7 +294,30 @@ async fn run_index_codebase(
                     full_reindex = true;
                 }
 
-                if diff.is_empty() && !full_reindex {
+                if !full_reindex {
+                    // The lexical cache is keyed by the normalized checkout
+                    // path, while a scoped collection name is not. A path
+                    // spelling change can therefore leave the manifest and
+                    // vector collection valid while the Tantivy digest moves.
+                    // Verify the lexical artifact independently: acknowledging
+                    // an unchanged update without it leaves search lexical-blind,
+                    // and an incremental update would only write changed files.
+                    let lexical_ready = match LexicalIndex::exists(path) {
+                        Ok(exists) => exists,
+                        Err(e) => {
+                            update_status_failed(state, path).await;
+                            return Err(e).context("Failed to check lexical index");
+                        }
+                    };
+                    if !lexical_ready {
+                        rebuild_lexical = true;
+                        warn!(path = %path.display(), "Lexical index is missing; rebuilding it from all files");
+                        warnings
+                            .push("lexical index was missing; rebuilt from all files".to_string());
+                    }
+                }
+
+                if diff.is_empty() && !full_reindex && !rebuild_lexical {
                     let previous_status = previous_status_before_index.clone().unwrap_or_default();
                     let vectors_inserted = if embeddings_enabled {
                         if let Some(count) = completed_vector_count(&previous_status) {
@@ -330,20 +354,28 @@ async fn run_index_codebase(
                 }
 
                 if !full_reindex {
-                    let changed_relative_paths = diff
-                        .added
-                        .iter()
-                        .chain(diff.modified.iter())
-                        .cloned()
-                        .collect::<BTreeSet<_>>();
-                    files_to_index = files
-                        .iter()
-                        .filter(|file_path| {
-                            changed_relative_paths.contains(&relative_path(path, file_path))
-                        })
-                        .cloned()
-                        .collect();
+                    if !rebuild_lexical {
+                        let changed_relative_paths = diff
+                            .added
+                            .iter()
+                            .chain(diff.modified.iter())
+                            .cloned()
+                            .collect::<BTreeSet<_>>();
+                        files_to_index = files
+                            .iter()
+                            .filter(|file_path| {
+                                changed_relative_paths.contains(&relative_path(path, file_path))
+                            })
+                            .cloned()
+                            .collect();
+                    }
 
+                    // A lexical rebuild indexes every file, but the vector
+                    // collection and manifest survive it. Carry the previous
+                    // chunk IDs and the modified/deleted paths in both cases:
+                    // deleted chunks must still be tombstoned, and unchanged
+                    // chunks must be refreshed with upsert instead of being
+                    // inserted again under the same primary key.
                     previous_chunk_ids = previous
                         .files
                         .iter()
@@ -549,13 +581,22 @@ async fn run_index_codebase(
     });
 
     let existing_row_ids: Arc<BTreeSet<i64>> = if embeddings_enabled && !full_reindex {
-        Arc::new(
-            stale_relative_paths
-                .iter()
-                .filter_map(|relative_path| previous_chunk_ids.get(relative_path))
-                .flat_map(|ids| ids.iter().map(|id| milvus_id_for_chunk_id(id.as_str())))
-                .collect(),
-        )
+        // A lexical rebuild re-indexes unchanged files too, so every previous
+        // primary key that survives must be refreshed rather than inserted
+        // again. A normal incremental update only touches changed paths.
+        let mut existing = BTreeSet::new();
+        if rebuild_lexical {
+            for ids in previous_chunk_ids.values() {
+                existing.extend(ids.iter().map(|id| milvus_id_for_chunk_id(id)));
+            }
+        } else {
+            for relative_path in &stale_relative_paths {
+                if let Some(ids) = previous_chunk_ids.get(relative_path) {
+                    existing.extend(ids.iter().map(|id| milvus_id_for_chunk_id(id)));
+                }
+            }
+        }
+        Arc::new(existing)
     } else {
         Arc::new(BTreeSet::new())
     };
@@ -1746,6 +1787,175 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("already up to date")));
+    }
+
+    #[tokio::test]
+    async fn test_update_rebuilds_missing_lexical_index_during_incremental_update() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("main.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+        fs::write(root.join("lib.rs"), "pub fn beta() -> i32 {\n    2\n}\n").unwrap();
+
+        let state = make_lexical_indexer_state(root);
+        index_codebase(&state, root, false).await.unwrap();
+        assert!(LexicalIndex::exists(root).unwrap());
+
+        // The scoped collection name and manifest can survive a path-spelling
+        // change while the Tantivy digest moves. Remove the lexical artifact
+        // to reproduce that state without changing any source file.
+        fs::remove_dir_all(cache_dir.path().join("sindexer").join("lexical-indexes")).unwrap();
+        assert!(!LexicalIndex::exists(root).unwrap());
+
+        // Change one file so this is a normal incremental update, not the
+        // no-op path. The missing lexical artifact must still force a full
+        // rebuild rather than indexing only the changed file.
+        fs::write(root.join("main.rs"), "pub fn alpha() -> i32 {\n    3\n}\n").unwrap();
+
+        let result = update_codebase_index(&state, root).await.unwrap();
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("lexical index was missing")));
+        assert_eq!(result.files_processed, 2);
+        assert!(LexicalIndex::exists(root).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_lexical_rebuild_keeps_vector_index_consistent() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(
+            root.join("unchanged.rs"),
+            "pub fn keep() -> i32 {\n    1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("changing.rs"),
+            "pub fn keep_me() -> i32 {\n    1\n}\n\npub fn remove_me() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("deleted.rs"),
+            "pub fn gone() -> i32 {\n    3\n}\n",
+        )
+        .unwrap();
+
+        let deletes = Arc::new(Mutex::new(Vec::new()));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let milvus = spawn_recording_mock_milvus_server(deletes.clone(), writes.clone()).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        index_codebase(&state, root, false).await.unwrap();
+
+        let first_manifest = state.manifest_store.load(root).unwrap().unwrap();
+        let chunk_ids = |relative_path: &str| -> Vec<String> {
+            first_manifest
+                .files
+                .iter()
+                .find(|file| file.relative_path == relative_path)
+                .and_then(|file| file.chunk_ids.clone())
+                .unwrap_or_else(|| panic!("missing chunk ids for {relative_path}"))
+        };
+        let unchanged_ids = chunk_ids("unchanged.rs");
+        let changing_ids = chunk_ids("changing.rs");
+        let deleted_ids = chunk_ids("deleted.rs");
+        assert_eq!(unchanged_ids.len(), 1);
+        assert_eq!(changing_ids.len(), 2);
+        assert_eq!(deleted_ids.len(), 1);
+
+        // Reproduce a path-spelling change: the manifest and vector
+        // collection survive while the Tantivy artifact moves.
+        fs::remove_dir_all(cache_dir.path().join("sindexer").join("lexical-indexes")).unwrap();
+        assert!(!LexicalIndex::exists(root).unwrap());
+
+        // Drop one function and one file while leaving the third untouched.
+        fs::write(
+            root.join("changing.rs"),
+            "pub fn keep_me() -> i32 {\n    1\n}\n",
+        )
+        .unwrap();
+        fs::remove_file(root.join("deleted.rs")).unwrap();
+
+        deletes.lock().unwrap().clear();
+        writes.lock().unwrap().clear();
+
+        let result = update_codebase_index(&state, root).await.unwrap();
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("lexical index was missing")));
+        assert_eq!(result.files_processed, 2);
+        assert_eq!(result.vectors_inserted, 2);
+
+        let updated_manifest = state.manifest_store.load(root).unwrap().unwrap();
+        let current_changing_ids = updated_manifest
+            .files
+            .iter()
+            .find(|file| file.relative_path == "changing.rs")
+            .and_then(|file| file.chunk_ids.clone())
+            .expect("updated changing.rs chunk ids");
+        assert_eq!(current_changing_ids.len(), 1);
+
+        // Modified and deleted files still tombstone their old vectors, while
+        // the surviving modified chunk is not deleted by path.
+        let recorded_deletes = deletes.lock().unwrap().clone();
+        assert_eq!(
+            recorded_deletes.len(),
+            1,
+            "expected one targeted delete, got {recorded_deletes:?}"
+        );
+        let delete_ids = recorded_deletes[0]
+            .get("ids")
+            .and_then(|ids| ids.as_array())
+            .expect("delete by primary key");
+        let deleted_id_set = delete_ids
+            .iter()
+            .filter_map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>();
+        let expected_deleted = changing_ids
+            .iter()
+            .filter(|id| !current_changing_ids.contains(id))
+            .chain(deleted_ids.iter())
+            .map(|id| milvus_id_for_chunk_id(id))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(deleted_id_set, expected_deleted);
+
+        // Every surviving chunk already had a primary key, so all writes must
+        // be upserts; insert would duplicate the unchanged and surviving rows.
+        let recorded_writes = writes.lock().unwrap().clone();
+        assert_eq!(
+            recorded_writes.len(),
+            1,
+            "expected one upsert batch, got {recorded_writes:?}"
+        );
+        assert_eq!(recorded_writes[0].0, "upsert");
+        let upserted_ids = recorded_writes[0]
+            .1
+            .get("data")
+            .and_then(|rows| rows.as_array())
+            .expect("upsert rows")
+            .iter()
+            .filter_map(|row| row.get("id").and_then(|id| id.as_i64()))
+            .collect::<BTreeSet<_>>();
+        let expected_upserts = unchanged_ids
+            .iter()
+            .chain(current_changing_ids.iter())
+            .map(|id| milvus_id_for_chunk_id(id))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(upserted_ids, expected_upserts);
+
+        assert!(updated_manifest
+            .files
+            .iter()
+            .all(|file| file.relative_path != "deleted.rs"));
+
+        embedding.wait().await;
+        milvus.wait().await;
     }
 
     #[tokio::test]

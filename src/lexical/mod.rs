@@ -309,9 +309,15 @@ mod cache_path_tests {
 
     #[test]
     fn trailing_slash_maps_to_the_same_cache_directory() {
+        // Compare the digest directory, not the absolute cache root: parallel
+        // tests may replace XDG_CACHE_HOME between the two calls.
         assert_eq!(
-            cache_dir_for(Path::new("/tmp/toolbelt")).unwrap(),
-            cache_dir_for(Path::new("/tmp/toolbelt/")).unwrap()
+            cache_dir_for(Path::new("/tmp/toolbelt"))
+                .unwrap()
+                .file_name(),
+            cache_dir_for(Path::new("/tmp/toolbelt/"))
+                .unwrap()
+                .file_name()
         );
     }
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -26,10 +27,14 @@ printf '%s\\n' "$*" >>"$log/ssh.log"
 if [ "${SSH_EXIT:-0}" -eq 0 ]; then
   case "$*" in
     *"docker compose ps"*)
-      printf '%s\\n' \\
-        '{"Service":"etcd","State":"running"}' \\
-        '{"Service":"minio","State":"running"}' \\
-        '{"Service":"standalone","State":"running"}'
+      printf '%s\\n' '{"Service":"etcd","State":"running"}'
+      if [ -n "${COMPOSE_DUPLICATE_ETCD:-}" ]; then
+        printf '%s\\n' '{"Service":"etcd","State":"running"}'
+      fi
+      printf '%s\\n' '{"Service":"minio","State":"running"}'
+      if [ -z "${COMPOSE_OMIT_STANDALONE:-}" ]; then
+        printf '%s\\n' '{"Service":"standalone","State":"running"}'
+      fi
       ;;
   esac
 fi
@@ -120,6 +125,7 @@ def _run(
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
 
 
@@ -132,6 +138,12 @@ def _log_lines(harness: Path) -> list[dict]:
 
 def _repair_log_lines(harness: Path) -> list[dict]:
     return [e for e in _log_lines(harness) if e.get("type") == "repair_action"]
+
+
+def _write_manifest(repo: Path, collection: str = "col-a") -> None:
+    manifest = repo / ".sindexer" / "index-manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps({"collection_name": collection}))
 
 
 def test_single_broken_reading_takes_no_action(tmp_path: Path):
@@ -268,3 +280,149 @@ def test_unchanged_output_without_repair(tmp_path: Path):
     assert lines[0]["status"] == "healthy"
     assert lines[0]["milvus_container"]["state"] == "compose-healthy"
     assert "repair_action" not in json.dumps(lines)
+
+
+def test_real_index_targets_schema_is_discovered(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    repos = harness / "repos"
+    indexed = repos / "indexed"
+    bare = repos / "bare"
+    upstream = repos / "upstream"
+    memory = repos / "memory"
+    for repo in (indexed, bare, upstream, memory):
+        repo.mkdir(parents=True)
+    for repo in (indexed, upstream, memory):
+        _write_manifest(repo)
+
+    grounding = harness / "agent-grounding" / "grounding"
+    grounding.mkdir(parents=True)
+    (grounding / "index-targets.json").write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-12-16T00:00:00+00:00",
+                "home": str(harness),
+                "active_primary": [
+                    {
+                        "name": "indexed",
+                        "path": str(indexed),
+                        "category": "own-org",
+                        "scope": "active",
+                    }
+                ],
+                "archive_projects": [
+                    {
+                        "name": "bare",
+                        "path": str(bare),
+                        "category": "own-org",
+                        "scope": "archive-projects",
+                    }
+                ],
+                "archive_retired": [],
+                "reference_upstream": [
+                    {
+                        "name": "upstream",
+                        "path": str(upstream),
+                        "category": "external",
+                        "scope": "archive-upstream",
+                    }
+                ],
+                "non_git_roots": [
+                    {
+                        "name": "memory",
+                        "path": str(memory),
+                        "kind": "non-git-root",
+                        "collection_hint": "sindexer",
+                    }
+                ],
+            }
+        )
+    )
+
+    res = _run(harness, log, "--json")
+    assert res.returncode == 1
+    assert "invalid index-targets" not in res.stderr
+    assert "listed no targets" not in res.stderr
+    payload = json.loads(res.stdout)
+    unindexed = payload["freshness"]["unindexed"]
+    assert any(
+        entry["repo"] == "bare"
+        and entry["repair"] == f"sindexer index '{bare}'"
+        for entry in unindexed
+    )
+    paths = {
+        entry["path"] for entry in payload["freshness"]["repos"] if "path" in entry
+    }
+    assert {str(indexed), str(upstream), str(memory)} <= paths
+    assert payload["freshness"]["tree_unparsed"] == 0
+
+
+def test_empty_or_whitespace_manifest_paths_invalidate_discovery(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    grounding = harness / "agent-grounding" / "grounding"
+    grounding.mkdir(parents=True)
+    (grounding / "index-targets.json").write_text(
+        json.dumps({"active_primary": [{"path": ""}, {"path": "   "}]})
+    )
+
+    res = _run(harness, log, "--json")
+    assert res.returncode == 1
+    assert "invalid index-targets.json; falling back to tree.md" in res.stderr
+    assert "listed no targets" not in res.stderr
+    assert json.loads(res.stdout)["status"] == "degraded"
+
+
+def test_duplicate_compose_service_does_not_replace_standalone(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    res = _run(
+        harness,
+        log,
+        "--json",
+        extra_env={"COMPOSE_DUPLICATE_ETCD": "1", "COMPOSE_OMIT_STANDALONE": "1"},
+    )
+    payload = json.loads(res.stdout)
+    assert payload["milvus_container"]["state"] == "compose-degraded"
+    assert payload["milvus_container"]["running"] == 2
+
+
+def test_both_search_backends_dead_is_incomplete(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    indexed = harness / "repos" / "indexed"
+    _write_manifest(indexed)
+    expected = harness / ".config" / "sindexer" / "expected-repos"
+    expected.parent.mkdir(parents=True, exist_ok=True)
+    expected.write_text(f"{indexed}\n")
+    manifest = indexed / ".sindexer" / "index-manifest.json"
+    os.utime(manifest, (0, 0))
+    sindexer = harness / ".local" / "bin" / "sindexer"
+    sindexer.write_text(
+        """#!/usr/bin/env bash
+case "${1:-}" in
+status) printf '{"status":"failed","collection_exists":true}' ;;
+collections) printf '{"collections":[{"name":"col-a","row_count":10}]}' ;;
+search)
+  printf 'error: vector search failed\\n' >&2
+  printf 'error: lexical search failed\\n' >&2
+  exit 1
+  ;;
+*) exit 0 ;;
+esac
+"""
+    )
+    sindexer.chmod(0o755)
+
+    res = _run(harness, log, "--json")
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    reasons = [entry["reason"] for entry in payload["freshness"]["unindexed"]]
+    assert (
+        "index manifest exists but a search probe did not confirm complete retrieval"
+        in reasons
+    )
