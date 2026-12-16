@@ -8,10 +8,11 @@ use tokio::task;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, error, info, instrument, warn};
 
+use crate::cli::{combine_backend_hits, BackendState};
 use crate::config::Config;
 use crate::embedding::{Embedder, EmbeddingClient, EmbeddingConfig, RateLimiter};
 use crate::lexical::LexicalIndex;
-use crate::mcp::hybrid::{fuse_hybrid_hits, HybridFusionOptions, HybridHit};
+use crate::mcp::hybrid::{HybridFusionOptions, HybridHit};
 use crate::mcp::indexer::IndexerState;
 use crate::mcp::state::{ContextState, SharedState};
 use crate::splitter::{CodeSplitter, Config as SplitterConfig};
@@ -187,30 +188,35 @@ impl Sindexer {
 
         let semantic_start = Instant::now();
         let vector_hits = if self.state.embedder.is_enabled() {
-            let hits = self.state.search(&collection, query, limit).await?;
+            let hits = match self.state.search(&collection, query, limit).await {
+                Ok(hits) => BackendState::Available(
+                    hits.into_iter()
+                        .map(|r| HybridHit {
+                            chunk: r.chunk,
+                            score: r.score,
+                        })
+                        .collect(),
+                ),
+                Err(err) => BackendState::Failed(err),
+            };
             debug!(
-                count = hits.len(),
+                count = hits.hit_count(),
                 elapsed_ms = semantic_start.elapsed().as_millis() as u64,
                 "Semantic search completed"
             );
-            hits.into_iter()
-                .map(|r| HybridHit {
-                    chunk: r.chunk,
-                    score: r.score,
-                })
-                .collect()
+            hits
         } else {
             debug!("Semantic search skipped (embeddings disabled)");
-            Vec::new()
+            BackendState::Disabled
         };
 
         let lexical_path = path.to_path_buf();
         let lexical_query = query.to_string();
         let lexical_start = Instant::now();
-        let lexical_hits = task::spawn_blocking(move || -> Result<Vec<HybridHit>> {
+        let lexical_hits = match task::spawn_blocking(move || -> Result<Option<Vec<HybridHit>>> {
             if !LexicalIndex::exists(&lexical_path)? {
                 debug!("No lexical index found at {}", lexical_path.display());
-                return Ok(Vec::new());
+                return Ok(None);
             }
             let idx = LexicalIndex::open(&lexical_path)?;
             let mut hits = idx.search(&lexical_query, limit)?;
@@ -219,14 +225,20 @@ impl Sindexer {
                     hit.chunk.file_path = lexical_path.join(&hit.chunk.relative_path);
                 }
             }
-            Ok(hits)
+            Ok(Some(hits))
         })
         .await
-        .context("lexical search task panicked")?
-        .context("lexical search failed")?;
+        {
+            Ok(Ok(Some(hits))) => BackendState::Available(hits),
+            Ok(Ok(None)) => BackendState::Disabled,
+            Ok(Err(err)) => BackendState::Failed(anyhow::anyhow!("lexical search failed: {err}")),
+            Err(err) => {
+                BackendState::Failed(anyhow::anyhow!("lexical search task panicked: {err}"))
+            }
+        };
 
         debug!(
-            lexical_hits = lexical_hits.len(),
+            lexical_hits = lexical_hits.hit_count(),
             lexical_ms = lexical_start.elapsed().as_millis() as u64,
             "Lexical search completed"
         );
@@ -235,7 +247,7 @@ impl Sindexer {
             limit,
             extension_filter: extensions.to_vec(),
         };
-        let fused = fuse_hybrid_hits(query, vector_hits, lexical_hits, &options);
+        let fused = combine_backend_hits(vector_hits, lexical_hits, query, &options)?;
 
         info!(
             results = fused.len(),

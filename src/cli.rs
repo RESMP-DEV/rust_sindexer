@@ -356,43 +356,51 @@ async fn perform_search(
     let collection = collection_name_from_path(path);
 
     let vector_hits = if state.embedder.is_enabled() {
-        state
-            .search(&collection, query, limit)
-            .await?
-            .into_iter()
-            .map(|result| HybridHit {
-                chunk: result.chunk,
-                score: result.score,
-            })
-            .collect::<Vec<_>>()
+        match state.search(&collection, query, limit).await {
+            Ok(results) => BackendState::Available(
+                results
+                    .into_iter()
+                    .map(|result| HybridHit {
+                        chunk: result.chunk,
+                        score: result.score,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(err) => BackendState::Failed(err),
+        }
     } else {
-        Vec::new()
+        BackendState::Disabled
     };
 
     let lexical_path = path.to_path_buf();
     let lexical_query = query.to_string();
-    let lexical_hits = task::spawn_blocking(move || -> anyhow::Result<Vec<HybridHit>> {
-        if !LexicalIndex::exists(&lexical_path)? {
-            return Ok(Vec::new());
-        }
-        let lexical_index = LexicalIndex::open(&lexical_path)?;
-        let mut hits = lexical_index.search(&lexical_query, limit)?;
-        for hit in &mut hits {
-            if hit.chunk.file_path.as_os_str().is_empty() {
-                hit.chunk.file_path = lexical_path.join(&hit.chunk.relative_path);
+    let lexical_hits =
+        match task::spawn_blocking(move || -> anyhow::Result<Option<Vec<HybridHit>>> {
+            if !LexicalIndex::exists(&lexical_path)? {
+                return Ok(None);
             }
-        }
-        Ok(hits)
-    })
-    .await
-    .map_err(|err| anyhow!("failed to join lexical search task: {err}"))?
-    .map_err(|err| anyhow!("failed to search lexical index: {err}"))?;
+            let lexical_index = LexicalIndex::open(&lexical_path)?;
+            let mut hits = lexical_index.search(&lexical_query, limit)?;
+            for hit in &mut hits {
+                if hit.chunk.file_path.as_os_str().is_empty() {
+                    hit.chunk.file_path = lexical_path.join(&hit.chunk.relative_path);
+                }
+            }
+            Ok(Some(hits))
+        })
+        .await
+        {
+            Ok(Ok(Some(hits))) => BackendState::Available(hits),
+            Ok(Ok(None)) => BackendState::Disabled,
+            Ok(Err(err)) => BackendState::Failed(anyhow!("failed to search lexical index: {err}")),
+            Err(err) => BackendState::Failed(anyhow!("failed to join lexical search task: {err}")),
+        };
 
     let options = HybridFusionOptions {
         limit,
         extension_filter: extensions,
     };
-    let fused = fuse_hybrid_hits(query, vector_hits, lexical_hits, &options);
+    let fused = combine_backend_hits(vector_hits, lexical_hits, query, &options)?;
     let metrics = usage::measure_hits(path, &fused);
     let results: Vec<serde_json::Value> = fused
         .into_iter()
@@ -412,6 +420,66 @@ async fn perform_search(
         json!({ "count": results.len(), "results": results }).to_string(),
         metrics,
     ))
+}
+
+/// IDX-009/IDX-010 fallback policy for the two search backends. `Disabled`
+/// means the backend was not configured or its index is absent; `Failed`
+/// means it was expected to answer but errored. Only a state with no usable
+/// backend aborts the search.
+pub(crate) enum BackendState {
+    Disabled,
+    Failed(anyhow::Error),
+    Available(Vec<HybridHit>),
+}
+
+impl BackendState {
+    pub(crate) fn hit_count(&self) -> usize {
+        match self {
+            Self::Available(hits) => hits.len(),
+            Self::Disabled | Self::Failed(_) => 0,
+        }
+    }
+}
+
+/// IDX-009/IDX-010 fallback policy for the two search backends: whichever
+/// backend fails degrades to the other with a stderr warning; only a failure
+/// on both sides aborts the search with one structured error. An `Ok(vec![])`
+/// from an absent-but-readable lexical index is a usable backend, not a
+/// failure.
+pub(crate) fn combine_backend_hits(
+    vector_hits: BackendState,
+    lexical_hits: BackendState,
+    query: &str,
+    options: &HybridFusionOptions,
+) -> Result<Vec<HybridHit>> {
+    match (vector_hits, lexical_hits) {
+        (BackendState::Available(vector), BackendState::Available(lexical)) => {
+            Ok(fuse_hybrid_hits(query, vector, lexical, options))
+        }
+        (BackendState::Available(vector), BackendState::Failed(err)) => {
+            eprintln!("warning: lexical index unavailable; using vector results only: {err}");
+            Ok(vector)
+        }
+        (BackendState::Failed(err), BackendState::Available(lexical)) => {
+            eprintln!("warning: vector search unavailable; using lexical results only: {err}");
+            Ok(lexical)
+        }
+        (BackendState::Available(hits), BackendState::Disabled)
+        | (BackendState::Disabled, BackendState::Available(hits)) => Ok(hits),
+        (BackendState::Failed(vector_err), BackendState::Failed(lexical_err)) => Err(anyhow!(
+            "search failed: both vector and lexical backends are unavailable; \
+             vector: {vector_err}; lexical: {lexical_err}"
+        )),
+        (BackendState::Disabled, BackendState::Failed(err)) => Err(anyhow!(
+            "search failed: embeddings are disabled and the lexical index is unavailable: {err}"
+        )),
+        (BackendState::Failed(err), BackendState::Disabled) => Err(anyhow!(
+            "search failed: vector search is unavailable and no lexical index exists: {err}"
+        )),
+        (BackendState::Disabled, BackendState::Disabled) => Err(anyhow!(
+            "search failed: embeddings are disabled and no lexical index exists"
+        )),
+    }
 }
 
 /// `overview` verb: repo structure at a glance, JSON by default.
@@ -837,11 +905,151 @@ pub async fn run(args: &[String]) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+    use super::{combine_backend_hits, run, BackendState};
+    use crate::mcp::hybrid::{HybridFusionOptions, HybridHit};
+    use crate::types::CodeChunk;
 
     /// Build a `Vec<String>` argument vector for `run`.
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    fn hit(content: &str) -> HybridHit {
+        HybridHit {
+            chunk: CodeChunk {
+                id: content.to_string(),
+                content: content.to_string(),
+                file_path: "/repo/src/a.rs".into(),
+                relative_path: "src/a.rs".into(),
+                start_line: 1,
+                end_line: 2,
+                language: "rust".into(),
+            },
+            score: 1.0,
+        }
+    }
+
+    fn options() -> HybridFusionOptions {
+        HybridFusionOptions {
+            limit: 10,
+            extension_filter: Vec::new(),
+        }
+    }
+
+    /// IDX-009: a failed lexical reader degrades to vector hits.
+    #[test]
+    fn lexical_failure_falls_back_to_vector_hits() {
+        let fused = combine_backend_hits(
+            BackendState::Available(vec![hit("vector")]),
+            BackendState::Failed(anyhow::anyhow!("index reader locked")),
+            "q",
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.content, "vector");
+    }
+
+    /// IDX-010: an unavailable vector backend (e.g. missing Milvus
+    /// collection) degrades to lexical hits.
+    #[test]
+    fn vector_failure_falls_back_to_lexical_hits() {
+        let fused = combine_backend_hits(
+            BackendState::Failed(anyhow::anyhow!("collection not found")),
+            BackendState::Available(vec![hit("lexical")]),
+            "q",
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.content, "lexical");
+    }
+
+    /// An absent lexical index is a disabled backend, not a failure; vector
+    /// hits still answer cleanly and without a warning-worthy failure.
+    #[test]
+    fn disabled_lexical_backend_degrades_to_vector_hits() {
+        let fused = combine_backend_hits(
+            BackendState::Available(vec![hit("vector")]),
+            BackendState::Disabled,
+            "q",
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.content, "vector");
+    }
+
+    /// Disabled embeddings degrade cleanly to lexical hits.
+    #[test]
+    fn disabled_vector_backend_degrades_to_lexical_hits() {
+        let fused = combine_backend_hits(
+            BackendState::Disabled,
+            BackendState::Available(vec![hit("lexical")]),
+            "q",
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].chunk.content, "lexical");
+    }
+
+    /// No usable backend: a disabled vector backend plus a failed lexical
+    /// backend is a structured error.
+    #[test]
+    fn disabled_vector_and_failed_lexical_is_an_error() {
+        let err = combine_backend_hits(
+            BackendState::Disabled,
+            BackendState::Failed(anyhow::anyhow!("lexical reader locked")),
+            "q",
+            &options(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("embeddings are disabled"));
+        assert!(err.to_string().contains("lexical reader locked"));
+    }
+
+    /// No usable backend: a failed vector backend plus an absent lexical
+    /// index is a structured error.
+    #[test]
+    fn failed_vector_and_disabled_lexical_is_an_error() {
+        let err = combine_backend_hits(
+            BackendState::Failed(anyhow::anyhow!("collection not found")),
+            BackendState::Disabled,
+            "q",
+            &options(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no lexical index exists"));
+        assert!(err.to_string().contains("collection not found"));
+    }
+
+    /// Both backends failing is one structured error naming both causes.
+    #[test]
+    fn both_backends_fail_with_structured_error() {
+        let err = combine_backend_hits(
+            BackendState::Failed(anyhow::anyhow!("vector down")),
+            BackendState::Failed(anyhow::anyhow!("lexical down")),
+            "q",
+            &options(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("vector and lexical"));
+        assert!(err.to_string().contains("vector down"));
+        assert!(err.to_string().contains("lexical down"));
+    }
+
+    /// Both backends usable still fuses the two hit lists.
+    #[test]
+    fn both_backends_available_fuse() {
+        let fused = combine_backend_hits(
+            BackendState::Available(vec![hit("v")]),
+            BackendState::Available(vec![hit("l")]),
+            "q",
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(fused.len(), 2);
     }
 
     /// Unknown flags are usage errors (exit 2).

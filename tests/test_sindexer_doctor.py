@@ -23,6 +23,16 @@ exit 0
 FAKE_SSH = """#!/usr/bin/env bash
 log="${FAKE_LOG:?}"
 printf '%s\\n' "$*" >>"$log/ssh.log"
+if [ "${SSH_EXIT:-0}" -eq 0 ]; then
+  case "$*" in
+    *"docker compose ps"*)
+      printf '%s\\n' \\
+        '{"Service":"etcd","State":"running"}' \\
+        '{"Service":"minio","State":"running"}' \\
+        '{"Service":"standalone","State":"running"}'
+      ;;
+  esac
+fi
 exit "${SSH_EXIT:-0}"
 """
 
@@ -151,7 +161,8 @@ def test_ladder_order_on_two_broken_readings(tmp_path: Path):
     assert kicks[0].endswith("dev.resmp.sindexer-strix-embed-tunnel")
     assert kicks[1].endswith("dev.resmp.sindexer-strix-milvus-tunnel")
     ssh_lines = (log / "ssh.log").read_text().splitlines()
-    assert any("systemctl start sindexer-milvus.service" in line for line in ssh_lines)
+    assert any("docker compose up -d" in line for line in ssh_lines)
+    assert not any("systemctl start sindexer-milvus.service" in line for line in ssh_lines)
     assert not any("restart sindexer-embed-gpu.service" in line for line in ssh_lines)
     audits = _repair_log_lines(harness)
     assert audits
@@ -237,6 +248,7 @@ def test_embed_restart_step_runs_only_when_embed_dead(tmp_path: Path):
     _run(harness, log, "--watch", "--repair", extra_env=dead)
     ssh_lines = (log / "ssh.log").read_text().splitlines()
     assert any("restart sindexer-embed-gpu.service" in line for line in ssh_lines)
+    assert not any("docker compose up -d" in line for line in ssh_lines)
     assert not any("systemctl start sindexer-milvus.service" in line for line in ssh_lines)
 
 
@@ -254,4 +266,5 @@ def test_unchanged_output_without_repair(tmp_path: Path):
     lines = _log_lines(harness)
     assert len(lines) == 1
     assert lines[0]["status"] == "healthy"
+    assert lines[0]["milvus_container"]["state"] == "compose-healthy"
     assert "repair_action" not in json.dumps(lines)

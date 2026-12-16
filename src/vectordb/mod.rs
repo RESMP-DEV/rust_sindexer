@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::vectordb::client::milvus_id_for_chunk_id;
 use std::borrow::Cow;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
 const COLLECTION_IDENTITY_ENV: &str = "SINDEXER_COLLECTION_IDENTITY";
@@ -197,10 +197,43 @@ fn build_relative_path_milvus_filter(relative_paths: &[String]) -> String {
 /// their path relative to the configured root so separate projects cannot
 /// alias the root collection or one another.
 pub fn collection_name_from_path(path: &Path) -> String {
+    let path = &normalize_collection_path(path);
     let identity = env::var(COLLECTION_IDENTITY_ENV).ok();
     let root = env::var(COLLECTION_ROOT_ENV).ok();
     let identity = scoped_collection_identity(path, identity.as_deref(), root.as_deref());
     collection_name_from_path_with_identity(path, identity.as_deref())
+}
+
+/// Normalizes a path for collection identity: `Components` collapses
+/// duplicate and trailing separators so `/a/b/` and `/a/b` hash to the same
+/// collection. The root path `/` keeps its single `RootDir` component.
+pub(crate) fn normalize_collection_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normal_depth > 0 {
+                    normalized.pop();
+                    normal_depth -= 1;
+                } else {
+                    // Preserve leading parents: a relative path may not
+                    // consume a parent it does not own.
+                    normalized.push("..");
+                }
+            }
+            component => {
+                normalized.push(component.as_os_str());
+                if matches!(component, std::path::Component::Normal(_)) {
+                    normal_depth += 1;
+                } else {
+                    normal_depth = 0;
+                }
+            }
+        }
+    }
+    normalized
 }
 
 fn scoped_collection_identity(
@@ -210,7 +243,10 @@ fn scoped_collection_identity(
 ) -> Option<String> {
     let identity = identity.and_then(non_empty_trimmed)?;
     let root = root.and_then(non_empty_trimmed)?;
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = path
+        .canonicalize()
+        .map(|canonical| normalize_collection_path(&canonical))
+        .unwrap_or_else(|_| normalize_collection_path(path));
     let root = Path::new(root)
         .canonicalize()
         .unwrap_or_else(|_| Path::new(root).to_path_buf());
@@ -298,6 +334,64 @@ fn identity_prefix(identity: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// IDX-008: trailing separators must not change the collection name.
+    #[test]
+    fn trailing_slash_paths_share_collection_identity() {
+        assert_eq!(
+            collection_name_from_path(Path::new("/tmp/toolbelt")),
+            collection_name_from_path(Path::new("/tmp/toolbelt/"))
+        );
+        assert_eq!(
+            collection_name_from_path(Path::new("/tmp/a//b///")),
+            collection_name_from_path(Path::new("/tmp/a/b"))
+        );
+        // Root edge case: `/` normalizes to itself, never to an empty path.
+        assert_eq!(
+            collection_name_from_path(Path::new("/")),
+            collection_name_from_path(Path::new("//"))
+        );
+        assert_eq!(
+            collection_name_from_path(Path::new("//")),
+            collection_name_from_path(Path::new("/"))
+        );
+    }
+
+    /// IDX-008: the scoped identity mode normalizes trailing slashes on the
+    /// repo root and on the configured root.
+    #[test]
+    fn scoped_identity_ignores_trailing_slashes() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("fleet")).unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let fleet = root.join("fleet");
+        let root_str = root.to_str().unwrap().to_string();
+        let fleet_str = fleet.to_str().unwrap().to_string();
+        assert_eq!(
+            scoped_collection_identity(
+                Path::new(&format!("{fleet_str}/")),
+                Some("shared"),
+                Some(&root_str)
+            ),
+            Some("shared/fleet".to_string())
+        );
+        assert_eq!(
+            scoped_collection_identity(
+                Path::new(&fleet_str),
+                Some("shared"),
+                Some(&format!("{root_str}/"))
+            ),
+            Some("shared/fleet".to_string())
+        );
+        assert_eq!(
+            scoped_collection_identity(
+                Path::new(&format!("{root_str}/")),
+                Some("shared"),
+                Some(&root_str)
+            ),
+            Some("shared".to_string())
+        );
+    }
 
     #[tokio::test]
     async fn local_delete_by_ids_matches_insert_primary_keys() {
@@ -435,5 +529,39 @@ mod tests {
         let name2 = collection_name_from_path_with_identity(&path2, Some(""));
 
         assert_ne!(name1, name2);
+    }
+
+    #[test]
+    fn test_normalize_collection_path_collapses_dots_and_trailing_slash() {
+        assert_eq!(
+            normalize_collection_path(Path::new("/tmp/toolbelt/")),
+            normalize_collection_path(Path::new("/tmp/./toolbelt"))
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("/tmp/a/../toolbelt")),
+            normalize_collection_path(Path::new("/tmp/toolbelt"))
+        );
+        assert_ne!(
+            normalize_collection_path(Path::new("/tmp/a/../toolbelt")),
+            normalize_collection_path(Path::new("/tmp/toolbelt/other"))
+        );
+    }
+
+    #[test]
+    fn test_normalize_collection_path_keeps_leading_parent_components() {
+        // A relative path may not consume a parent it does not own; this must
+        // not collapse to `other`.
+        assert_eq!(
+            normalize_collection_path(Path::new("../other")),
+            Path::new("../other")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("../../other")),
+            Path::new("../../other")
+        );
+        assert_eq!(
+            normalize_collection_path(Path::new("a/../other")),
+            Path::new("other")
+        );
     }
 }
