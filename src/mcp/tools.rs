@@ -587,6 +587,8 @@ impl CodebaseTools {
         params: &SearchCodeParams,
     ) -> Result<(SearchResults, PathBuf, crate::usage::HitMetrics), McpError> {
         let path = validate_directory_path(&params.path)?;
+        crate::exclusions::check_access(&path, "search")
+            .map_err(|err| McpError::invalid_params(err.to_string(), None))?;
 
         // Validate limit
         if params.limit == 0 {

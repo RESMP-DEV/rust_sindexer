@@ -102,6 +102,14 @@ Every search and index/update run appends a usage event to
 ~/.context/usage/sindexer.jsonl (best-effort, never fails the command);
 SINDEXER_USAGE_LOG overrides the path, SINDEXER_USAGE_LOG=0 disables.
 
+HARD/SOFT EXCLUSIONS:
+    config/index-exclusions.json in agent-grounding is the authority
+    (override with SINDEXER_EXCLUSIONS=<file>). A hard exclusion refuses
+    index, update, search, and overview for that path. A soft exclusion
+    warns and continues only because the caller named the path explicitly.
+    Excluded paths are never expected by sindexer-doctor. `clear` is never
+    blocked so a leaked index can be removed.
+
 MCP MODE:
     With no arguments sindexer speaks newline-delimited JSON-RPC on stdio,
     meant to be launched by an MCP client. Set EMBEDDING_URL to enable
@@ -308,6 +316,7 @@ async fn cmd_search(
     limit: usize,
     extensions: Vec<String>,
 ) -> Result<i32> {
+    crate::exclusions::check_access(path, "search")?;
     let start = Instant::now();
     let outcome = perform_search(path, query, limit, extensions).await;
     let duration_ms = start.elapsed().as_millis() as u64;
@@ -488,6 +497,7 @@ pub(crate) fn combine_backend_hits(
 
 /// `overview` verb: repo structure at a glance, JSON by default.
 async fn cmd_overview(path: &Path, depth: usize, token_budget: usize, human: bool) -> Result<i32> {
+    crate::exclusions::check_access(path, "overview")?;
     let walk_path = path.to_path_buf();
     let follow_links = Config::from_env().follow_symlinks;
     let result = task::spawn_blocking(move || {
@@ -557,6 +567,10 @@ async fn resolve_status_json(state: &SharedState, path: &Path) -> Result<serde_j
 
 /// `status` verb: index status with live-rows reconciliation and collection existence check, as JSON.
 async fn cmd_status(path: &Path) -> Result<i32> {
+    if let Some(payload) = crate::exclusions::status_payload(path)? {
+        println!("{}", serde_json::to_string(&payload)?);
+        return Ok(0);
+    }
     let state = shared_state();
     let payload = resolve_status_json(&state, path).await?;
     println!("{}", serde_json::to_string(&payload)?);

@@ -343,6 +343,38 @@ out=$(doctor "$H" --json); code=$?
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "'"$H"'/repos/not-on-disk")] | length')" = "0" ] || fail "a missing index-targets candidate was added to the fleet"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "/definitely/not/here")] | length')" = "0" ] || fail "index-targets extraction accepted an unrelated absolute string"
 
+# --- hard/soft exclusions leave the fleet and never become repairs ----------
+H="$STUBS/home-excluded"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" \
+	"$H/repos/isolated/.sindexer" "$H/repos/frontend"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+printf '{"collection_name":"c1"}' >"$H/repos/isolated/.sindexer/index-manifest.json"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{"active_primary":[{"name":"indexed","path":"$H/repos/indexed"},{"name":"bare","path":"$H/repos/bare"},
+                   {"name":"isolated","path":"$H/repos/isolated"},{"name":"frontend","path":"$H/repos/frontend"}],
+ "excluded":[{"name":"isolated","path":"$H/repos/isolated","mode":"hard","reason":"isolated lane"},
+             {"name":"frontend","path":"$H/repos/frontend","mode":"soft","reason":"not a search target"}]}
+EOF
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "a hard-excluded index violation exited $code, expected 1 (degraded): $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded_count')" = "2" ] || fail "excluded_count is not 2"
+[ "$(printf '%s' "$out" | jq -r '.freshness.hard_excluded_count')" = "1" ] || fail "hard_excluded_count is not 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.soft_excluded_count')" = "1" ] || fail "soft_excluded_count is not 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "1" ] || fail "an excluded path was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repo')" = "bare" ] || fail "the non-excluded unindexed repository is not the only unindexed entry"
+[ "$(printf '%s' "$out" | jq -r '.freshness.exclusion_violations[0].repo')" = "isolated" ] || fail "the hard-excluded index violation is not named"
+[ "$(printf '%s' "$out" | jq -r '.freshness.exclusion_violations[0].repair')" = "sindexer clear '$H/repos/isolated'" ] || fail "the exclusion violation does not name sindexer clear"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "isolated")] | length')" = "0" ] || fail "a hard-excluded repository was checked by the freshness walk"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "frontend")] | length')" = "0" ] || fail "a soft-excluded repository was checked by the freshness walk"
+out=$(doctor "$H" --repo "$H/repos/isolated"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a hard-excluded path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not report hard exclusion"
+[ "$(printf '%s' "$out" | jq -r '.mode')" = "hard" ] || fail "--repo does not report the hard mode"
+out=$(doctor "$H" --repo "$H/repos/frontend"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a soft-excluded path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.mode')" = "soft" ] || fail "--repo does not report the soft mode"
+
 # ... and malformed JSON warns and falls back to tree.md.
 H="$STUBS/home-bad-targets"
 make_home "$H"

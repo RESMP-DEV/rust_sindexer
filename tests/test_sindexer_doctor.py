@@ -426,3 +426,109 @@ esac
         "index manifest exists but a search probe did not confirm complete retrieval"
         in reasons
     )
+
+
+def test_hard_and_soft_exclusions_leave_the_fleet(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    repos = harness / "repos"
+    indexed = repos / "indexed"
+    bare = repos / "bare"
+    isolated = repos / "isolated"
+    frontend = repos / "frontend"
+    for repo in (indexed, bare, isolated, frontend):
+        repo.mkdir(parents=True)
+    _write_manifest(indexed)
+    _write_manifest(isolated, collection="c1")
+    grounding = harness / "agent-grounding" / "grounding"
+    grounding.mkdir(parents=True)
+    _write_manifest(harness / "agent-grounding")
+    (grounding / "index-targets.json").write_text(
+        json.dumps(
+            {
+                "active_primary": [
+                    {"name": "indexed", "path": str(indexed)},
+                    {"name": "bare", "path": str(bare)},
+                    {"name": "isolated", "path": str(isolated)},
+                    {"name": "frontend", "path": str(frontend)},
+                ],
+                "excluded": [
+                    {
+                        "name": "isolated",
+                        "path": str(isolated),
+                        "mode": "hard",
+                        "reason": "isolated lane",
+                    },
+                    {
+                        "name": "frontend",
+                        "path": str(frontend),
+                        "mode": "soft",
+                        "reason": "not a search target",
+                    },
+                ],
+            }
+        )
+    )
+
+    res = _run(harness, log, "--json")
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    fresh = payload["freshness"]
+    assert [entry["repo"] for entry in fresh["unindexed"]] == ["bare"]
+    assert [entry["repo"] for entry in fresh["excluded"]] == ["isolated", "frontend"]
+    assert fresh["excluded_count"] == 2
+    assert fresh["hard_excluded_count"] == 1
+    assert fresh["soft_excluded_count"] == 1
+    assert len(fresh["exclusion_violations"]) == 1
+    assert fresh["exclusion_violations"][0]["repo"] == "isolated"
+    assert fresh["exclusion_violations"][0]["repair"] == f"sindexer clear '{isolated}'"
+    paths = {entry.get("path") for entry in fresh["repos"]}
+    assert str(isolated) not in paths
+    assert str(frontend) not in paths
+
+
+def test_repo_mode_reports_excluded_policy(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    isolated = harness / "repos" / "isolated"
+    frontend = harness / "repos" / "frontend"
+    isolated.mkdir(parents=True)
+    frontend.mkdir(parents=True)
+    grounding = harness / "agent-grounding" / "grounding"
+    grounding.mkdir(parents=True)
+    (grounding / "index-targets.json").write_text(
+        json.dumps(
+            {
+                "active_primary": [],
+                "excluded": [
+                    {
+                        "name": "isolated",
+                        "path": str(isolated),
+                        "mode": "hard",
+                        "reason": "isolated lane",
+                    },
+                    {
+                        "name": "frontend",
+                        "path": str(frontend),
+                        "mode": "soft",
+                        "reason": "not a search target",
+                    },
+                ],
+            }
+        )
+    )
+
+    res = _run(harness, log, "--repo", str(isolated))
+    assert res.returncode == 0
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is True
+    assert payload["status"] == "excluded"
+    assert payload["mode"] == "hard"
+
+    res = _run(harness, log, "--repo", str(frontend))
+    assert res.returncode == 0
+    payload = json.loads(res.stdout)
+    assert payload["status"] == "excluded"
+    assert payload["mode"] == "soft"

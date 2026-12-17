@@ -190,6 +190,15 @@ and MCP modes need consistent explicit embedding configuration — an
 embedding-dimension change deliberately invalidates the index manifest and
 triggers a full rebuild.
 
+### Hard and soft index exclusions
+
+`config/index-exclusions.json` in `agent-grounding` is the authority
+(override with `SINDEXER_EXCLUSIONS=<file>`). A `hard` entry makes the binary
+refuse `index`, `update`, `search`, and `overview` for that path. A `soft`
+entry warns and continues only because the caller named the path explicitly.
+Excluded paths are never expected by `sindexer-doctor`; `clear` is never
+blocked so a leaked index can be removed.
+
 ### Repo overview
 
 `sindexer overview <path> [--depth N] [--tokens N] [--human]` answers "what
