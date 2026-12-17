@@ -532,3 +532,49 @@ def test_repo_mode_reports_excluded_policy(tmp_path: Path):
     payload = json.loads(res.stdout)
     assert payload["status"] == "excluded"
     assert payload["mode"] == "soft"
+
+
+def test_invalid_exclusion_mode_is_a_policy_error(tmp_path: Path):
+    harness = tmp_path / "home"
+    harness.mkdir()
+    log = _setup(harness)
+    broken = harness / "repos" / "broken"
+    broken.mkdir(parents=True)
+    gone = harness / "repos" / "gone"
+    grounding = harness / "agent-grounding" / "grounding"
+    grounding.mkdir(parents=True)
+    _write_manifest(harness / "agent-grounding")
+    (grounding / "index-targets.json").write_text(
+        json.dumps(
+            {
+                "active_primary": [{"name": "broken", "path": str(broken)}],
+                "excluded": [
+                    {
+                        "name": "broken",
+                        "path": str(broken),
+                        "mode": "Hard",
+                        "reason": "typo",
+                    },
+                    {
+                        "name": "gone",
+                        "path": str(gone),
+                        "mode": "hard",
+                        "reason": "deleted",
+                    },
+                ],
+            }
+        )
+    )
+
+    res = _run(harness, log, "--json")
+    assert res.returncode == 1
+    fresh = json.loads(res.stdout)["freshness"]
+    assert fresh["invalid_excluded_count"] == 1
+    assert fresh["excluded"][0]["mode"] == "invalid"
+    assert fresh["exclusion_violations"][0]["reason"] == "invalid exclusion mode"
+    assert fresh["unindexed_count"] == 0
+    assert all(entry.get("repo") != "broken" for entry in fresh["repos"])
+
+    res = _run(harness, log, "--repo", str(gone))
+    assert res.returncode == 0
+    assert json.loads(res.stdout)["status"] == "excluded"

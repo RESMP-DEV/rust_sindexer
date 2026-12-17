@@ -197,7 +197,9 @@ triggers a full rebuild.
 refuse `index`, `update`, `search`, and `overview` for that path. A `soft`
 entry warns and continues only because the caller named the path explicitly.
 Excluded paths are never expected by `sindexer-doctor`; `clear` is never
-blocked so a leaked index can be removed.
+blocked so a leaked index can be removed. Paths are matched canonically, so a
+symlink alias, a `..` component, or a subdirectory cannot evade a hard
+exclusion.
 
 ### Repo overview
 

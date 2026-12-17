@@ -29,6 +29,7 @@ mk_stub() { # name, body
 
 mk_stub launchctl "printf '4242\\t-\\tdev.resmp.sindexer-strix-embed-tunnel\\n4243\\t-\\tdev.resmp.sindexer-strix-milvus-tunnel\\n'"
 mk_stub nc "exit 0"
+# shellcheck disable=SC2016  # stub body must expand when the stub runs
 mk_stub ssh 'case "$*" in
 *"docker compose ps"*)
 	printf "%s\\n" "{\"Service\":\"etcd\",\"State\":\"running\"}" \
@@ -374,6 +375,40 @@ out=$(doctor "$H" --repo "$H/repos/isolated"); code=$?
 out=$(doctor "$H" --repo "$H/repos/frontend"); code=$?
 [ "$code" -eq 0 ] || fail "--repo on a soft-excluded path exited $code, expected 0: $out"
 [ "$(printf '%s' "$out" | jq -r '.mode')" = "soft" ] || fail "--repo does not report the soft mode"
+
+# --- invalid exclusion mode is a policy error, never an index repair ---------
+H="$STUBS/home-invalid-mode"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/broken"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{"active_primary":[{"name":"broken","path":"$H/repos/broken"}],
+ "excluded":[{"name":"broken","path":"$H/repos/broken","mode":"Hard","reason":"typo"}]}
+EOF
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "an invalid exclusion mode exited $code, expected 1 (degraded): $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.invalid_excluded_count')" = "1" ] || fail "invalid_excluded_count is not 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded[0].mode')" = "invalid" ] || fail "the invalid exclusion is not reported with mode invalid"
+[ "$(printf '%s' "$out" | jq -r '.freshness.exclusion_violations[0].reason')" = "invalid exclusion mode" ] || fail "the invalid exclusion mode is not named as a violation"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "0" ] || fail "an invalid-mode path was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "broken")] | length')" = "0" ] || fail "an invalid-mode path was checked by the freshness walk"
+
+# --- a deleted excluded path still answers excluded, not broken -------------
+H="$STUBS/home-deleted-excluded"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/real"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+ln -s "$H/repos/real" "$H/repos/alias"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{"active_primary":[],"excluded":[{"name":"gone","path":"$H/repos/gone","mode":"hard","reason":"deleted"},
+             {"name":"real","path":"$H/repos/real","mode":"hard","reason":"isolated"}]}
+EOF
+out=$(doctor "$H" --repo "$H/repos/gone"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a deleted excluded path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not report a deleted excluded path as excluded"
+out=$(doctor "$H" --repo "$H/repos/alias"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a symlink alias exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not resolve a symlink alias before the exclusion check"
 
 # ... and malformed JSON warns and falls back to tree.md.
 H="$STUBS/home-bad-targets"
