@@ -9,6 +9,7 @@ version: '3.5'
 services:
   etcd:
     container_name: milvus-etcd
+    restart: unless-stopped
     image: quay.io/coreos/etcd:v3.5.16
     environment:
       - ETCD_AUTO_COMPACTION_MODE=revision
@@ -26,6 +27,7 @@ services:
 
   minio:
     container_name: milvus-minio
+    restart: unless-stopped
     image: bitnamilegacy/minio:2024.12.18
     user: "1001:1001"
     environment:
@@ -38,13 +40,17 @@ services:
       - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/minio:/bitnami/minio/data
     command: /opt/bitnami/minio/bin/minio server /bitnami/minio/data --console-address ":9001"
     healthcheck:
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000"]
+      # bitnami/minio links /bin/sh to dash, which has no /dev/tcp, so a
+      # bash-only redirect fails forever (15232 straight failures observed).
+      # curl ships in the image and hits MinIO's own liveness endpoint.
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
       interval: 30s
       timeout: 20s
       retries: 3
 
   standalone:
     container_name: milvus-standalone
+    restart: unless-stopped
     image: milvusdb/milvus:v2.5.3
     command: ["milvus", "run", "standalone"]
     security_opt:
