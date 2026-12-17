@@ -392,6 +392,37 @@ if [ -f "$TARGETS_JSON" ]; then
 		esac
 	done < <(jq -r '.excluded[]? | [(.mode // ""), .path, (.reason // "")] | @tsv' \
 		"$TARGETS_JSON" 2>/dev/null)
+	# Report every exclusion, including a path that was never in REPOS. The
+	# fleet filter below only decides what the freshness walk checks; the
+	# excluded list is the policy record and must not shrink with the fleet.
+	excluded_lines=""
+	exclusion_violations=""
+	i=0
+	while [ "$i" -lt "${#excluded_paths[@]}" ]; do
+		ex_path="${excluded_paths[$i]}"
+		ex_mode="${excluded_modes[$i]}"
+		ex_reason="${excluded_reasons[$i]}"
+		indexed=false
+		collection=""
+		if [ -f "$ex_path/.sindexer/index-manifest.json" ]; then
+			indexed=true
+			collection=$(jq -r '.collection_name // ""' "$ex_path/.sindexer/index-manifest.json" 2>/dev/null || true)
+		fi
+		entry=$(jq -nc --arg repo "${ex_path##*/}" --arg path "$ex_path" \
+			--arg mode "$ex_mode" --arg reason "$ex_reason" \
+			--argjson indexed "$indexed" --arg collection "$collection" \
+			'{repo:$repo,path:$path,mode:$mode,reason:$reason,indexed:$indexed,collection:$collection}')
+		excluded_lines="${excluded_lines}${entry}"$'\n'
+		if [ "$ex_mode" = "hard" ] && [ "$indexed" = "true" ]; then
+			warn
+			violation=$(jq -nc --arg repo "${ex_path##*/}" --arg path "$ex_path" \
+				--arg collection "$collection" \
+				--arg repair "sindexer clear $(shell_quote "$ex_path")" \
+				'{repo:$repo,path:$path,collection:$collection,reason:"hard-excluded path has an index",repair:$repair}')
+			exclusion_violations="${exclusion_violations}${violation}"$'\n'
+		fi
+		i=$((i + 1))
+	done
 fi
 
 is_excluded() { # $1 = path -> 0 when the path is hard- or soft-excluded
@@ -436,27 +467,6 @@ exclusion_reason() { # $1 = excluded path -> reason
 filtered_repos=()
 for r in ${REPOS[@]+"${REPOS[@]}"}; do
 	if is_excluded "$r"; then
-		mode=$(exclusion_mode "$r")
-		reason=$(exclusion_reason "$r")
-		indexed=false
-		collection=""
-		if [ -f "$r/.sindexer/index-manifest.json" ]; then
-			indexed=true
-			collection=$(jq -r '.collection_name // ""' "$r/.sindexer/index-manifest.json" 2>/dev/null || true)
-		fi
-		entry=$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
-			--arg mode "$mode" --arg reason "$reason" \
-			--argjson indexed "$indexed" --arg collection "$collection" \
-			'{repo:$repo,path:$path,mode:$mode,reason:$reason,indexed:$indexed,collection:$collection}')
-		excluded_lines="${excluded_lines}${entry}"$'\n'
-		if [ "$mode" = "hard" ] && [ "$indexed" = "true" ]; then
-			warn
-			violation=$(jq -nc --arg repo "${r##*/}" --arg path "$r" \
-				--arg collection "$collection" \
-				--arg repair "sindexer clear $(shell_quote "$r")" \
-				'{repo:$repo,path:$path,collection:$collection,reason:"hard-excluded path has an index",repair:$repair}')
-			exclusion_violations="${exclusion_violations}${violation}"$'\n'
-		fi
 		continue
 	fi
 	filtered_repos+=("$r")
