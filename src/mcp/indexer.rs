@@ -197,6 +197,8 @@ async fn run_index_codebase(
     force: bool,
     incremental_only: bool,
 ) -> Result<IndexResult> {
+    let action = if incremental_only { "update" } else { "index" };
+    crate::exclusions::check_access(path, action)?;
     let start = Instant::now();
     let mut warnings = Vec::new();
     let embeddings_enabled = state.embedder.is_enabled();

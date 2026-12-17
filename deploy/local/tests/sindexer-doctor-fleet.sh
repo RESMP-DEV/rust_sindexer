@@ -29,6 +29,7 @@ mk_stub() { # name, body
 
 mk_stub launchctl "printf '4242\\t-\\tdev.resmp.sindexer-strix-embed-tunnel\\n4243\\t-\\tdev.resmp.sindexer-strix-milvus-tunnel\\n'"
 mk_stub nc "exit 0"
+# shellcheck disable=SC2016  # stub body must expand when the stub runs
 mk_stub ssh 'case "$*" in
 *"docker compose ps"*)
 	printf "%s\\n" "{\"Service\":\"etcd\",\"State\":\"running\"}" \
@@ -342,6 +343,108 @@ out=$(doctor "$H" --json); code=$?
 [ "$(printf '%s' "$out" | jq -r '.freshness.tree_unparsed')" = "1" ] || fail "a missing index-targets candidate is dropped without being counted"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "'"$H"'/repos/not-on-disk")] | length')" = "0" ] || fail "a missing index-targets candidate was added to the fleet"
 [ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.path == "/definitely/not/here")] | length')" = "0" ] || fail "index-targets extraction accepted an unrelated absolute string"
+
+# --- hard/soft exclusions leave the fleet and never become repairs ----------
+H="$STUBS/home-excluded"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" \
+	"$H/repos/isolated/.sindexer" "$H/repos/frontend"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+printf '{"collection_name":"c1"}' >"$H/repos/isolated/.sindexer/index-manifest.json"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{"active_primary":[{"name":"indexed","path":"$H/repos/indexed"},{"name":"bare","path":"$H/repos/bare"},
+                   {"name":"isolated","path":"$H/repos/isolated"},{"name":"frontend","path":"$H/repos/frontend"}],
+ "excluded":[{"name":"isolated","path":"$H/repos/isolated","mode":"hard","reason":"isolated lane"},
+             {"name":"frontend","path":"$H/repos/frontend","mode":"soft","reason":"not a search target"}]}
+EOF
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "a hard-excluded index violation exited $code, expected 1 (degraded): $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded_count')" = "2" ] || fail "excluded_count is not 2"
+[ "$(printf '%s' "$out" | jq -r '.freshness.hard_excluded_count')" = "1" ] || fail "hard_excluded_count is not 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.soft_excluded_count')" = "1" ] || fail "soft_excluded_count is not 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "1" ] || fail "an excluded path was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed[0].repo')" = "bare" ] || fail "the non-excluded unindexed repository is not the only unindexed entry"
+[ "$(printf '%s' "$out" | jq -r '.freshness.exclusion_violations[0].repo')" = "isolated" ] || fail "the hard-excluded index violation is not named"
+[ "$(printf '%s' "$out" | jq -r '.freshness.exclusion_violations[0].repair')" = "sindexer clear '$H/repos/isolated'" ] || fail "the exclusion violation does not name sindexer clear"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "isolated")] | length')" = "0" ] || fail "a hard-excluded repository was checked by the freshness walk"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "frontend")] | length')" = "0" ] || fail "a soft-excluded repository was checked by the freshness walk"
+out=$(doctor "$H" --repo "$H/repos/isolated"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a hard-excluded path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not report hard exclusion"
+[ "$(printf '%s' "$out" | jq -r '.mode')" = "hard" ] || fail "--repo does not report the hard mode"
+out=$(doctor "$H" --repo "$H/repos/frontend"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a soft-excluded path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.mode')" = "soft" ] || fail "--repo does not report the soft mode"
+
+# --- invalid exclusion mode is a policy error, never an index repair ---------
+H="$STUBS/home-invalid-mode"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/broken"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{"active_primary":[{"name":"broken","path":"$H/repos/broken"}],
+ "excluded":[{"name":"broken","path":"$H/repos/broken","mode":"Hard","reason":"typo"}]}
+EOF
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 1 ] || fail "an invalid exclusion mode exited $code, expected 1 (degraded): $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.invalid_excluded_count')" = "1" ] || fail "invalid_excluded_count is not 1"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded[0].mode')" = "invalid" ] || fail "the invalid exclusion is not reported with mode invalid"
+[ "$(printf '%s' "$out" | jq -r '.freshness.exclusion_violations[0].reason')" = "invalid exclusion mode" ] || fail "the invalid exclusion mode is not named as a violation"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "0" ] || fail "an invalid-mode path was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "broken")] | length')" = "0" ] || fail "an invalid-mode path was checked by the freshness walk"
+
+# --- a deleted excluded path still answers excluded, not broken -------------
+H="$STUBS/home-deleted-excluded"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/real"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+ln -s "$H/repos/real" "$H/repos/alias"
+cat >"$H/agent-grounding/grounding/index-targets.json" <<EOF
+{"active_primary":[],"excluded":[{"name":"gone","path":"$H/repos/gone","mode":"hard","reason":"deleted"},
+             {"name":"real","path":"$H/repos/real","mode":"hard","reason":"isolated"}]}
+EOF
+out=$(doctor "$H" --repo "$H/repos/gone"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a deleted excluded path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not report a deleted excluded path as excluded"
+out=$(doctor "$H" --repo "$H/repos/alias"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a symlink alias exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not resolve a symlink alias before the exclusion check"
+
+# --- a backslash in a path survives the policy parser ----------------------
+H="$STUBS/home-backslash"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/back\\slash"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+jq -n --arg path "$H/repos/back\\slash" \
+	'{active_primary:[{name:"backslash",path:$path}],
+	  excluded:[{name:"backslash",path:$path,mode:"hard",reason:"backslash"}]}' \
+	>"$H/agent-grounding/grounding/index-targets.json"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a hard-excluded path with a backslash exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded[0].path')" = "$H/repos/back\\slash" ] || fail "the exclusion parser corrupted a backslash in a path"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "0" ] || fail "a backslash path was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "backslash")] | length')" = "0" ] || fail "a backslash path was checked by the freshness walk"
+out=$(doctor "$H" --repo "$H/repos/back\\slash"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a backslash path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not report a backslash path as excluded"
+
+# --- a parent exclusion covers repositories inside it ---------------------
+H="$STUBS/home-parent-excluded"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/mono/frontend"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+jq -n --arg mono "$H/repos/mono" --arg frontend "$H/repos/mono/frontend" \
+	'{active_primary:[{name:"frontend",path:$frontend}],
+	  excluded:[{name:"mono",path:$mono,mode:"hard",reason:"parent lane"}]}' \
+	>"$H/agent-grounding/grounding/index-targets.json"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a parent-excluded repository exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "0" ] || fail "a repository inside a parent exclusion was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded[0].repo')" = "mono" ] || fail "the parent exclusion is not reported"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "frontend")] | length')" = "0" ] || fail "a repository inside a parent exclusion was checked by the freshness walk"
+out=$(doctor "$H" --repo "$H/repos/mono/frontend"); code=$?
+[ "$code" -eq 0 ] || fail "--repo inside a parent exclusion exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo inside a parent exclusion is not reported as excluded"
 
 # ... and malformed JSON warns and falls back to tree.md.
 H="$STUBS/home-bad-targets"

@@ -82,3 +82,12 @@ after editing it.
 - An expected repository with no index is a failure: the doctor reports it
   under `unindexed` with its repair (`sindexer index` or `sindexer update`)
   and exits non-zero. `deploy/local/tests/sindexer-doctor-fleet.sh` proves it.
+- `index-targets.json` may carry an `excluded` group. Both `hard` and `soft`
+  entries are removed from the fleet before the freshness walk, so the doctor
+  never reports them as unindexed. A hard-excluded path that still has a
+  manifest is reported under `exclusion_violations` with `sindexer clear` as
+  the repair; the doctor never indexes or drops it. `--repo` returns
+  `status: excluded` for either mode, including when the excluded path has
+  been deleted. An invalid mode is reported as an exclusion violation and is
+  still filtered from the fleet. Exclusion paths are matched canonically so a
+  symlink alias cannot evade the check.

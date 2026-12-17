@@ -398,6 +398,8 @@ impl CodebaseTools {
         let params = params.0;
         info!(path = %params.path, force = params.force, "index_codebase called");
         let path = validate_directory_path(&params.path)?;
+        crate::exclusions::check_access(&path, "index")
+            .map_err(|err| McpError::invalid_params(err.to_string(), None))?;
 
         if self.state.is_indexing(&path) && !params.force {
             return Err(invalid_path(format!(
@@ -469,6 +471,8 @@ impl CodebaseTools {
         let params = params.0;
         info!(path = %params.path, "update_index called");
         let path = validate_directory_path(&params.path)?;
+        crate::exclusions::check_access(&path, "update")
+            .map_err(|err| McpError::invalid_params(err.to_string(), None))?;
 
         if self.state.is_indexing(&path) {
             return Err(invalid_path(format!(
@@ -587,6 +591,8 @@ impl CodebaseTools {
         params: &SearchCodeParams,
     ) -> Result<(SearchResults, PathBuf, crate::usage::HitMetrics), McpError> {
         let path = validate_directory_path(&params.path)?;
+        crate::exclusions::check_access(&path, "search")
+            .map_err(|err| McpError::invalid_params(err.to_string(), None))?;
 
         // Validate limit
         if params.limit == 0 {

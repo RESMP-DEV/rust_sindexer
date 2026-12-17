@@ -24,6 +24,10 @@
 # (RESMP-DEV/<repo> under own-org), merged with the machine-readable
 # index-targets.json manifest, plus the roots named below that are not owned
 # checkouts. A hand-kept list drifted once and hid a finished trainer.
+# The manifest's "excluded" group is the hard/soft exclusion authority:
+# excluded paths are removed from the fleet before the freshness walk, a
+# hard-excluded path that still has an index is reported as a policy
+# violation, and no repair ever indexes an excluded path.
 #   sindexer-doctor --watch --repair
 #                              log, then run the bounded self-repair ladder
 #   sindexer-doctor --repair   run the self-repair ladder (human report too)
@@ -63,7 +67,8 @@ Modes:
   (no argument)   human-readable report
   --json          single JSON object on stdout
   --watch         append one JSON line to the watchdog log
-  --repo DIR      one repository: exit 0 only if its index is completed
+  --repo DIR      one repository: exit 0 only if its index is completed,
+                  or if the path is excluded by policy (status: excluded)
   --watch --repair
                   append one JSON line, then run the self-repair ladder
   --repair        run the self-repair ladder (human report as usual)
@@ -345,9 +350,159 @@ warn() {
 	[ "$STATUS" -lt 1 ] && STATUS=1 || true
 	return 0
 }
+
+canonical_path() { # $1 = path -> symlink-resolved path when it exists
+	local path="$1"
+	# Bash 3.2 turns ${path//\/\//\/} into a literal backslash before the
+	# component, so collapse duplicate separators with sed instead.
+	path=$(printf '%s' "$path" | sed 's|//*|/|g')
+	while [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; do
+		path="${path%/}"
+	done
+	if [ -d "$path" ]; then
+		(cd "$path" 2>/dev/null && pwd -P) || printf '%s' "$path"
+	else
+		printf '%s' "$path"
+	fi
+}
+
 if [ "$discovery_invalid" -eq 1 ]; then
 	warn
 fi
+
+# --- hard/soft index exclusions ---------------------------------------------
+# index-targets.json carries an "excluded" group written by agent-grounding
+# from config/index-exclusions.json. Both modes leave the fleet before the
+# freshness walk; a hard-excluded path that still has a manifest is a policy
+# violation, never an invitation to index it. The arrays are parallel because
+# Bash 3.2 has no associative arrays.
+excluded_paths=()
+excluded_canonicals=()
+excluded_modes=()
+excluded_reasons=()
+excluded_count=0
+hard_excluded_count=0
+soft_excluded_count=0
+invalid_excluded_count=0
+excluded_lines=""
+exclusion_violations=""
+if [ -f "$TARGETS_JSON" ]; then
+	# @tsv escapes backslashes and read -r does not decode them, so a path
+	# with a backslash would be corrupted. A unit separator is raw in jq -r
+	# output and cannot appear in a POSIX path component.
+	unit_sep=$(printf '\037')
+	while IFS="$unit_sep" read -r ex_mode ex_path ex_reason; do
+		[ -n "$ex_path" ] || continue
+# shellcheck disable=SC2088  # literal tilde prefix, not an expansion
+		case "$ex_path" in
+		'~/'*) ex_path="$HOME/${ex_path:2}" ;;
+		esac
+		ex_canonical=$(canonical_path "$ex_path")
+		case "$ex_mode" in
+		hard | soft) ;;
+		*)
+			# An invalid mode is a policy error, not permission to index the
+			# path. Filter it from the fleet, degrade the report, and name the
+			# config fix instead of an index repair.
+			warn
+			ex_mode="invalid"
+			invalid_excluded_count=$((invalid_excluded_count + 1))
+			violation=$(jq -nc --arg repo "${ex_path##*/}" --arg path "$ex_path" \
+				'{repo:$repo,path:$path,reason:"invalid exclusion mode",repair:"fix config/index-exclusions.json"}')
+			exclusion_violations="${exclusion_violations}${violation}"$'\n'
+			;;
+		esac
+		excluded_paths+=("$ex_path")
+		excluded_canonicals+=("$ex_canonical")
+		excluded_modes+=("$ex_mode")
+		excluded_reasons+=("$ex_reason")
+		excluded_count=$((excluded_count + 1))
+		case "$ex_mode" in
+		hard) hard_excluded_count=$((hard_excluded_count + 1)) ;;
+		soft) soft_excluded_count=$((soft_excluded_count + 1)) ;;
+		invalid) ;;
+		esac
+	done < <(jq -r --arg sep "$unit_sep" \
+		'.excluded[]? | [(.mode // ""), .path, (.reason // "")] | join($sep)' \
+		"$TARGETS_JSON" 2>/dev/null)
+	# Report every exclusion, including a path that was never in REPOS. The
+	# fleet filter below only decides what the freshness walk checks; the
+	# excluded list is the policy record and must not shrink with the fleet.
+	i=0
+	while [ "$i" -lt "${#excluded_paths[@]}" ]; do
+		ex_path="${excluded_paths[$i]}"
+		ex_mode="${excluded_modes[$i]}"
+		ex_reason="${excluded_reasons[$i]}"
+		indexed=false
+		collection=""
+		if [ -f "$ex_path/.sindexer/index-manifest.json" ]; then
+			indexed=true
+			collection=$(jq -r '.collection_name // ""' "$ex_path/.sindexer/index-manifest.json" 2>/dev/null || true)
+		fi
+		entry=$(jq -nc --arg repo "${ex_path##*/}" --arg path "$ex_path" \
+			--arg mode "$ex_mode" --arg reason "$ex_reason" \
+			--argjson indexed "$indexed" --arg collection "$collection" \
+			'{repo:$repo,path:$path,mode:$mode,reason:$reason,indexed:$indexed,collection:$collection}')
+		excluded_lines="${excluded_lines}${entry}"$'\n'
+		if [ "$ex_mode" = "hard" ] && [ "$indexed" = "true" ]; then
+			warn
+			violation=$(jq -nc --arg repo "${ex_path##*/}" --arg path "$ex_path" \
+				--arg collection "$collection" \
+				--arg repair "sindexer clear $(shell_quote "$ex_path")" \
+				'{repo:$repo,path:$path,collection:$collection,reason:"hard-excluded path has an index",repair:$repair}')
+			exclusion_violations="${exclusion_violations}${violation}"$'\n'
+		fi
+		i=$((i + 1))
+	done
+fi
+
+exclusion_index() { # $1 = path -> index of the matching exclusion, or 1
+	local candidate i canonical
+	candidate=$(canonical_path "$1")
+	i=0
+	while [ "$i" -lt "${#excluded_canonicals[@]}" ]; do
+		canonical="${excluded_canonicals[$i]}"
+		if [ "$canonical" = "$candidate" ]; then
+			printf '%s' "$i"
+			return 0
+		fi
+		# An exclusion on a parent directory covers every checkout inside it,
+		# matching the binary's canonical subpath refusal.
+		case "$candidate" in
+		"$canonical"/*)
+			printf '%s' "$i"
+			return 0
+			;;
+		esac
+		i=$((i + 1))
+	done
+	return 1
+}
+
+is_excluded() { # $1 = path -> 0 when the path is hard- or soft-excluded
+	exclusion_index "$1" >/dev/null
+}
+
+exclusion_mode() { # $1 = excluded path -> hard|soft|invalid
+	local index
+	index=$(exclusion_index "$1") || return 1
+	printf '%s' "${excluded_modes[$index]}"
+}
+
+exclusion_reason() { # $1 = excluded path -> reason
+	local index
+	index=$(exclusion_index "$1") || return 1
+	printf '%s' "${excluded_reasons[$index]}"
+}
+
+filtered_repos=()
+for r in ${REPOS[@]+"${REPOS[@]}"}; do
+	if is_excluded "$r"; then
+		continue
+	fi
+	filtered_repos+=("$r")
+done
+REPOS=(${filtered_repos[@]+"${filtered_repos[@]}"})
 
 probe_dim() { # $1=url  -> "dim ms" or "error"
 	local r t tmp
@@ -382,13 +537,29 @@ if [ "${1:-}" = "--repo" ]; then
 	while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
 		target="${target%/}"
 	done
-	if [ -z "$target" ] || [ ! -d "$target" ]; then
-		jq -nc '{ok:false,detail:"--repo needs an existing directory"}'
+	[ -n "$target" ] || { jq -nc '{ok:false,detail:"--repo needs a directory"}'; exit 2; }
+	# Resolve an existing path through symlinks and `..` so an alias cannot
+	# evade the exclusion check. A deleted path stays as written so a policy
+	# exclusion can still answer "excluded" without a directory.
+	match_target=$(canonical_path "$target")
+	repo_name="${target##*/}"
+	[ -n "$repo_name" ] || repo_name="$target"
+	if is_excluded "$match_target"; then
+		jq -nc --arg repo "$repo_name" --arg path "$target" \
+			--arg mode "$(exclusion_mode "$match_target")" \
+			--arg reason "$(exclusion_reason "$match_target")" \
+			'{ok:true,repo:$repo,path:$path,status:"excluded",mode:$mode,reason:$reason,repair:"none: policy excludes this path"}'
+		exit 0
+	fi
+	case "$target" in
+	/*) ;;
+	*) target="$match_target" ;;
+	esac
+	if [ ! -d "$target" ]; then
+		jq -nc --arg path "$target" '{ok:false,path:$path,detail:"--repo needs an existing directory"}'
 		exit 2
 	fi
 	wrapper="$HOME/.local/bin/sindexer"
-	repo_name="${target##*/}"
-	[ -n "$repo_name" ] || repo_name="$target"
 	repo_unknown() { # $1 = repair, $2 = detail
 		jq -nc --arg repo "$repo_name" --arg path "$target" \
 			--arg repair "$1" --arg detail "$2" \
@@ -709,6 +880,8 @@ for r in ${REPOS[@]+"${REPOS[@]}"}; do
 done
 fresh_json=$(printf '%s' "$fresh_lines" | jq -s -c '.')
 unindexed_json=$(printf '%s' "$unindexed_lines" | jq -s -c '.')
+excluded_json=$(printf '%s' "$excluded_lines" | jq -s -c '.')
+exclusion_violations_json=$(printf '%s' "$exclusion_violations" | jq -s -c '.')
 if [ "$tree_unparsed" -gt 0 ]; then
 	warn
 fi
@@ -722,8 +895,14 @@ j_fresh=$(jq -nc \
 	--argjson archived "$archived" \
 	--argjson repos "$fresh_json" \
 	--argjson unindexed "$unindexed_json" \
+	--argjson excluded "$excluded_json" \
+	--argjson excluded_count "$excluded_count" \
+	--argjson hard_excluded_count "$hard_excluded_count" \
+	--argjson soft_excluded_count "$soft_excluded_count" \
+	--argjson invalid_excluded_count "$invalid_excluded_count" \
+	--argjson exclusion_violations "$exclusion_violations_json" \
 	--argjson tree_unparsed "$tree_unparsed" \
-	'{warn_days:$warn_days,stale:$stale,verified_current:$verified_current,incomplete:$incomplete,missing_manifest:$missing_manifest,missing_collection:$missing_collection,archived:$archived,tree_unparsed:$tree_unparsed,unindexed:$unindexed,unindexed_count:($unindexed|length),repos:$repos}')
+	'{warn_days:$warn_days,stale:$stale,verified_current:$verified_current,incomplete:$incomplete,missing_manifest:$missing_manifest,missing_collection:$missing_collection,archived:$archived,tree_unparsed:$tree_unparsed,unindexed:$unindexed,unindexed_count:($unindexed|length),excluded:$excluded,excluded_count:$excluded_count,hard_excluded_count:$hard_excluded_count,soft_excluded_count:$soft_excluded_count,invalid_excluded_count:$invalid_excluded_count,exclusion_violations:$exclusion_violations,repos:$repos}')
 
 # --- informational: LM Studio fallback + Strix -------------------------------
 lms_dim=$(probe_dim "$LMS_URL" | cut -d' ' -f1)
@@ -875,8 +1054,10 @@ case "$MODE" in
       "embed 1236:    \(.embedding_endpoint.ok // false) host=\(.embedding_endpoint.host // "-") dim=\(.embedding_endpoint.dimension // "-") latency=\(.embedding_endpoint.latency_ms // "-")ms",
       "milvus:        \(.milvus.ok // false) collections=\(.milvus.n // "-") rows=\(.milvus.rows // "-") container=\(.milvus_container.state // "-")",
       "freshness:     stale=\(.freshness.stale) verified=\(.freshness.verified_current // 0) missing_manifest=\(.freshness.missing_manifest) missing_collection=\(.freshness.missing_collection // 0) (warn \( .freshness.warn_days)d) oldest=\([.freshness.repos[] | select(.age_days != null) | .age_days] | max // 0)d",
+      "excluded:      \(.freshness.excluded_count // 0) (hard=\(.freshness.hard_excluded_count // 0), soft=\(.freshness.soft_excluded_count // 0), invalid=\(.freshness.invalid_excluded_count // 0))",
       (if (.freshness.tree_unparsed // 0) > 0 then "tree:          \(.freshness.tree_unparsed) owned line(s) in the grounding tree did not resolve to an existing checkout; those checkouts are invisible until the tree is fixed" else empty end),
       (if (.freshness.unindexed_count // 0) > 0 then "unindexed:     \(.freshness.unindexed_count) expected repository or repositories have no usable index; repair before building on them:", (.freshness.unindexed[] | "  \(.repo): \(.reason) -> \(.repair)") else empty end),
+      (if (.freshness.exclusion_violations // [] | length) > 0 then "exclusion:     hard-excluded path has an index; remove it:", (.freshness.exclusion_violations[] | "  \(.repo): \(.reason) -> \(.repair)") else empty end),
       (if (.freshness.missing_collection // 0) > 0 then "missing_cols:  \([.freshness.repos[] | select(.in_milvus == false and .age_days != null) | .repo] | join(", "))" else empty end),
       "lmstudio 1234: dim=\(.lmstudio_fallback.dimension) (fallback)",
       "strix:         reachable=\(.strix.reachable)",
