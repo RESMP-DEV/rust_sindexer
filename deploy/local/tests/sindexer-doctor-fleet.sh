@@ -428,6 +428,24 @@ out=$(doctor "$H" --repo "$H/repos/back\\slash"); code=$?
 [ "$code" -eq 0 ] || fail "--repo on a backslash path exited $code, expected 0: $out"
 [ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not report a backslash path as excluded"
 
+# --- a parent exclusion covers repositories inside it ---------------------
+H="$STUBS/home-parent-excluded"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/mono/frontend"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+jq -n --arg mono "$H/repos/mono" --arg frontend "$H/repos/mono/frontend" \
+	'{active_primary:[{name:"frontend",path:$frontend}],
+	  excluded:[{name:"mono",path:$mono,mode:"hard",reason:"parent lane"}]}' \
+	>"$H/agent-grounding/grounding/index-targets.json"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a parent-excluded repository exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "0" ] || fail "a repository inside a parent exclusion was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded[0].repo')" = "mono" ] || fail "the parent exclusion is not reported"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "frontend")] | length')" = "0" ] || fail "a repository inside a parent exclusion was checked by the freshness walk"
+out=$(doctor "$H" --repo "$H/repos/mono/frontend"); code=$?
+[ "$code" -eq 0 ] || fail "--repo inside a parent exclusion exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo inside a parent exclusion is not reported as excluded"
+
 # ... and malformed JSON warns and falls back to tree.md.
 H="$STUBS/home-bad-targets"
 make_home "$H"
