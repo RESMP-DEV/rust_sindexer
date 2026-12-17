@@ -32,3 +32,5 @@ tasks/
 
 # Python bytecode in deployment kits
 __pycache__/
+# required by the rust-cargo canary
+target/
