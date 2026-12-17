@@ -410,6 +410,24 @@ out=$(doctor "$H" --repo "$H/repos/alias"); code=$?
 [ "$code" -eq 0 ] || fail "--repo on a symlink alias exited $code, expected 0: $out"
 [ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not resolve a symlink alias before the exclusion check"
 
+# --- a backslash in a path survives the policy parser ----------------------
+H="$STUBS/home-backslash"
+make_home "$H"
+mkdir -p "$H/agent-grounding/grounding" "$H/agent-grounding/.sindexer" "$H/repos/back\\slash"
+printf '{"collection_name":"c1"}' >"$H/agent-grounding/.sindexer/index-manifest.json"
+jq -n --arg path "$H/repos/back\\slash" \
+	'{active_primary:[{name:"backslash",path:$path}],
+	  excluded:[{name:"backslash",path:$path,mode:"hard",reason:"backslash"}]}' \
+	>"$H/agent-grounding/grounding/index-targets.json"
+out=$(doctor "$H" --json); code=$?
+[ "$code" -eq 0 ] || fail "a hard-excluded path with a backslash exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.freshness.excluded[0].path')" = "$H/repos/back\\slash" ] || fail "the exclusion parser corrupted a backslash in a path"
+[ "$(printf '%s' "$out" | jq -r '.freshness.unindexed_count')" = "0" ] || fail "a backslash path was reported as unindexed"
+[ "$(printf '%s' "$out" | jq -r '[.freshness.repos[] | select(.repo == "backslash")] | length')" = "0" ] || fail "a backslash path was checked by the freshness walk"
+out=$(doctor "$H" --repo "$H/repos/back\\slash"); code=$?
+[ "$code" -eq 0 ] || fail "--repo on a backslash path exited $code, expected 0: $out"
+[ "$(printf '%s' "$out" | jq -r '.status')" = "excluded" ] || fail "--repo does not report a backslash path as excluded"
+
 # ... and malformed JSON warns and falls back to tree.md.
 H="$STUBS/home-bad-targets"
 make_home "$H"

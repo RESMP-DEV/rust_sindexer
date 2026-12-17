@@ -353,8 +353,11 @@ warn() {
 
 canonical_path() { # $1 = path -> symlink-resolved path when it exists
 	local path="$1"
-	while [ "${path//\/\//\/}" != "$path" ]; do
-		path="${path//\/\//\/}"
+	# Bash 3.2 turns ${path//\/\//\/} into a literal backslash before the
+	# component, so collapse duplicate separators with sed instead.
+	path=$(printf '%s' "$path" | sed 's|//*|/|g')
+	while [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; do
+		path="${path%/}"
 	done
 	if [ -d "$path" ]; then
 		(cd "$path" 2>/dev/null && pwd -P) || printf '%s' "$path"
@@ -384,7 +387,11 @@ invalid_excluded_count=0
 excluded_lines=""
 exclusion_violations=""
 if [ -f "$TARGETS_JSON" ]; then
-	while IFS=$'\t' read -r ex_mode ex_path ex_reason; do
+	# @tsv escapes backslashes and read -r does not decode them, so a path
+	# with a backslash would be corrupted. A unit separator is raw in jq -r
+	# output and cannot appear in a POSIX path component.
+	unit_sep=$(printf '\037')
+	while IFS="$unit_sep" read -r ex_mode ex_path ex_reason; do
 		[ -n "$ex_path" ] || continue
 # shellcheck disable=SC2088  # literal tilde prefix, not an expansion
 		case "$ex_path" in
@@ -415,7 +422,8 @@ if [ -f "$TARGETS_JSON" ]; then
 		soft) soft_excluded_count=$((soft_excluded_count + 1)) ;;
 		invalid) ;;
 		esac
-	done < <(jq -r '.excluded[]? | [(.mode // ""), .path, (.reason // "")] | @tsv' \
+	done < <(jq -r --arg sep "$unit_sep" \
+		'.excluded[]? | [(.mode // ""), .path, (.reason // "")] | join($sep)' \
 		"$TARGETS_JSON" 2>/dev/null)
 	# Report every exclusion, including a path that was never in REPOS. The
 	# fleet filter below only decides what the freshness walk checks; the
