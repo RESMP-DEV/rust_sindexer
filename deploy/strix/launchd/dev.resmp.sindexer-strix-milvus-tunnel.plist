@@ -13,7 +13,7 @@
   <key>KeepAlive</key>
   <true/>
   <key>ThrottleInterval</key>
-  <integer>10</integer>
+  <integer>3</integer>
   <key>StandardErrorPath</key>
   <string>/Users/kearm/Library/Logs/sindexer-strix-milvus-tunnel.err</string>
   <key>StandardOutPath</key>
