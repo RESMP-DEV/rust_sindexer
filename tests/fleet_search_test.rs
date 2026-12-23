@@ -355,6 +355,7 @@ async fn fleet_search_embeds_once_fuses_roots_and_honors_exclusions() {
 
     let exclusions = base.path().join("exclusions.json");
     write_exclusions(&exclusions, &hard, &soft);
+    let usage_log = base.path().join("usage.jsonl");
 
     let embedding_requests = Arc::new(AtomicUsize::new(0));
     let embedding = spawn_embedding_server(embedding_requests.clone()).await;
@@ -393,6 +394,10 @@ async fn fleet_search_embeds_once_fuses_roots_and_honors_exclusions() {
             ("EMBEDDING_MODEL", "test".to_string()),
             ("EMBEDDING_DIMENSION", "3".to_string()),
             ("MILVUS_URL", milvus.base_url.clone()),
+            (
+                "SINDEXER_USAGE_LOG",
+                usage_log.to_string_lossy().to_string(),
+            ),
         ],
     )
     .await;
@@ -408,6 +413,9 @@ async fn fleet_search_embeds_once_fuses_roots_and_honors_exclusions() {
     assert_eq!(payload["backend_errors"], json!([]));
     assert_eq!(payload["roots_searched"], 2);
     assert_eq!(payload["roots_skipped"], 2);
+    assert_eq!(payload["roots_skipped_unindexed"], 0);
+    assert!(payload["embed_ms"].as_u64().is_some());
+    assert!(payload["search_ms"].as_u64().is_some());
     let results = payload["results"].as_array().unwrap();
     let repos = results
         .iter()
@@ -435,6 +443,20 @@ async fn fleet_search_embeds_once_fuses_roots_and_honors_exclusions() {
         assert!(score > 1.0 / 61.0, "expected a fused score, got {score}");
     }
     assert_eq!(embedding_requests.load(Ordering::SeqCst), 1);
+    let usage_line = std::fs::read_to_string(&usage_log).unwrap();
+    let usage_event: Value = serde_json::from_str(usage_line.trim()).unwrap();
+    assert_eq!(usage_event["event"], "search");
+    assert_eq!(usage_event["repo"], "<fleet>");
+    assert_eq!(usage_event["roots_searched"], 2);
+    assert_eq!(usage_event["roots_skipped_unindexed"], 0);
+    assert_eq!(usage_event["degraded"], false);
+    assert_eq!(usage_event["backend_error_count"], 0);
+    assert_eq!(usage_event["backend_errors"], json!([]));
+    assert_eq!(usage_event["hit_files"], 2);
+    assert!(usage_event["hit_file_bytes"].as_u64().unwrap() > 0);
+    assert!(usage_event["top_hit_file_bytes"].as_u64().unwrap() > 0);
+    assert!(usage_event["embed_ms"].as_u64().is_some());
+    assert!(usage_event["search_ms"].as_u64().is_some());
     embedding.abort();
     milvus.abort();
 }

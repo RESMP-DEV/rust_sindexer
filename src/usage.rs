@@ -5,8 +5,9 @@
 //! index/update run appends one JSON line to the usage log. The default log
 //! is `~/.context/usage/sindexer.jsonl`; `SINDEXER_USAGE_LOG` overrides the
 //! path, and `SINDEXER_USAGE_LOG=0` (or `off`/`false`) disables logging
-//! entirely. Telemetry writes never fail the command being measured: all
-//! errors are swallowed after a debug log line.
+//! entirely. Telemetry writes never fail the command being measured: write
+//! errors are warned loudly but never abort the command. The log rotates to
+//! `sindexer.jsonl.1` once it exceeds 10 MB, so it never grows unboundedly.
 //!
 //! The `usage` verb aggregates the log into token-savings estimates. Tokens
 //! are approximated as bytes/4, the search side is the measured output
@@ -18,14 +19,24 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::mcp::hybrid::HybridHit;
 use crate::types::CodeChunk;
 
 pub const USAGE_LOG_ENV: &str = "SINDEXER_USAGE_LOG";
+
+/// Rotate `sindexer.jsonl` to `sindexer.jsonl.1` once the log exceeds this
+/// size; only the current log and one rotated generation are kept.
+pub const USAGE_LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// At most this many backend errors are embedded in a fleet search event;
+/// `backend_error_count` always reports the full total.
+pub const MAX_FLEET_BACKEND_ERRORS: usize = 8;
 
 const METHODOLOGY: &str = "Tokens are estimated as bytes/4. search_output is \
 the measured JSON payload agents read (CLI stdout or MCP tool result). The \
@@ -91,25 +102,168 @@ pub struct SearchLog<'a> {
     /// Serialized payload size the caller read (stdout JSON / tool result).
     pub output_bytes: usize,
     pub error: Option<&'a str>,
+    /// Fleet-only telemetry; `None` for single-repo searches.
+    pub fleet: Option<FleetLog<'a>>,
+}
+
+/// Fleet-search telemetry attached to a `--fleet` search event.
+#[derive(Debug, Clone, Copy)]
+pub struct FleetLog<'a> {
+    pub roots_searched: usize,
+    /// Roots skipped because neither backend had an index;
+    /// resolution-time exclusions and duplicates are not counted here.
+    pub roots_skipped_unindexed: usize,
+    pub embed_ms: u64,
+    pub search_ms: u64,
+    pub degraded: bool,
+    pub backend_errors: &'a [String],
+}
+
+impl<'a> FleetLog<'a> {
+    pub fn from_results(results: &'a crate::fleet::FleetSearchResults) -> Self {
+        Self {
+            roots_searched: results.roots_searched,
+            roots_skipped_unindexed: results.roots_skipped_unindexed,
+            embed_ms: results.embed_ms,
+            search_ms: results.search_ms,
+            degraded: results.degraded,
+            backend_errors: &results.backend_errors,
+        }
+    }
+
+    pub fn from_error(error: &'a crate::fleet::FleetSearchError) -> Self {
+        Self {
+            roots_searched: error.roots_searched,
+            roots_skipped_unindexed: error.roots_skipped_unindexed,
+            embed_ms: error.embed_ms,
+            search_ms: error.search_ms,
+            degraded: !error.backend_errors.is_empty(),
+            backend_errors: &error.backend_errors,
+        }
+    }
+}
+
+/// Typed schema of a logged search event. The fleet fields are optional so
+/// legacy `sindexer.jsonl` lines (single-repo searches only) deserialize
+/// unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchUsageEvent {
+    pub mode: String,
+    pub repo: String,
+    pub query: String,
+    pub limit: usize,
+    pub results: usize,
+    pub excerpt_chars: usize,
+    pub hit_files: usize,
+    pub hit_file_bytes: u64,
+    pub top_hit_file_bytes: u64,
+    pub output_bytes: usize,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roots_searched: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roots_skipped_unindexed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_error_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_errors: Option<Vec<String>>,
+    pub v: String,
+    pub ts_ms: u64,
+    pub ts: String,
+}
+
+/// Partial progress a failed index run actually completed before the error,
+/// when the failure point recorded it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexPartialCounts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_processed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks_created: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings_generated: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectors_inserted: Option<usize>,
+}
+
+/// Typed schema of a logged index/update event. Count fields are optional:
+/// failed runs record `ok: false`, the error, and any partial counts instead
+/// of fabricated zeros.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexUsageEvent {
+    pub mode: String,
+    pub verb: String,
+    pub repo: String,
+    /// `Some` on every newly logged event; legacy lines without `ok`
+    /// deserialize to `None` (their `error` field already marks failures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_processed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks_created: Option<usize>,
+    pub duration_ms: u64,
+    pub lexical_only: bool,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<IndexPartialCounts>,
+    pub v: String,
+    pub ts_ms: u64,
+    pub ts: String,
+}
+
+/// Reader-side schema for any logged event. New optional fields keep
+/// deserialization backwards compatible with legacy lines.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "event")]
+pub enum UsageEvent {
+    #[serde(rename = "search")]
+    Search(Box<SearchUsageEvent>),
+    #[serde(rename = "index")]
+    Index(Box<IndexUsageEvent>),
 }
 
 pub fn log_search(log: SearchLog<'_>) {
-    let value = json!({
-        "event": "search",
-        "mode": log.mode,
-        "repo": log.repo.display().to_string(),
-        "query": log.query,
-        "limit": log.limit,
-        "results": log.metrics.results,
-        "excerpt_chars": log.metrics.excerpt_chars,
-        "hit_files": log.metrics.hit_files,
-        "hit_file_bytes": log.metrics.hit_file_bytes,
-        "top_hit_file_bytes": log.metrics.top_hit_file_bytes,
-        "output_bytes": log.output_bytes,
-        "duration_ms": log.duration_ms,
-        "error": log.error,
-    });
-    append_event(value);
+    let ts_ms = now_ms();
+    let event = SearchUsageEvent {
+        mode: log.mode.to_string(),
+        repo: log.repo.display().to_string(),
+        query: log.query.to_string(),
+        limit: log.limit,
+        results: log.metrics.results,
+        excerpt_chars: log.metrics.excerpt_chars,
+        hit_files: log.metrics.hit_files,
+        hit_file_bytes: log.metrics.hit_file_bytes,
+        top_hit_file_bytes: log.metrics.top_hit_file_bytes,
+        output_bytes: log.output_bytes,
+        duration_ms: log.duration_ms,
+        error: log.error.map(str::to_string),
+        roots_searched: log.fleet.map(|fleet| fleet.roots_searched),
+        roots_skipped_unindexed: log.fleet.map(|fleet| fleet.roots_skipped_unindexed),
+        embed_ms: log.fleet.map(|fleet| fleet.embed_ms),
+        search_ms: log.fleet.map(|fleet| fleet.search_ms),
+        degraded: log.fleet.map(|fleet| fleet.degraded),
+        backend_error_count: log.fleet.map(|fleet| fleet.backend_errors.len()),
+        backend_errors: log.fleet.map(|fleet| {
+            fleet
+                .backend_errors
+                .iter()
+                .take(MAX_FLEET_BACKEND_ERRORS)
+                .cloned()
+                .collect()
+        }),
+        v: env!("CARGO_PKG_VERSION").to_string(),
+        ts_ms,
+        ts: iso_utc_from_ms(ts_ms),
+    };
+    append_typed_event(&event, "search");
 }
 
 /// One index/update run (CLI verbs; MCP index tools where wired).
@@ -118,25 +272,45 @@ pub struct IndexLog<'a> {
     /// "index" or "update"
     pub verb: &'a str,
     pub repo: &'a Path,
-    pub files_processed: usize,
-    pub chunks_created: usize,
+    /// Counts when the run succeeded; `None` on failures unless partial
+    /// progress was recorded on the error.
+    pub files_processed: Option<usize>,
+    pub chunks_created: Option<usize>,
     pub duration_ms: u64,
     pub lexical_only: bool,
     pub error: Option<&'a str>,
+    pub partial: Option<IndexPartialCounts>,
 }
 
 pub fn log_index(log: IndexLog<'_>) {
-    let value = json!({
-        "event": "index",
-        "mode": log.mode,
-        "verb": log.verb,
-        "repo": log.repo.display().to_string(),
-        "files_processed": log.files_processed,
-        "chunks_created": log.chunks_created,
-        "duration_ms": log.duration_ms,
-        "lexical_only": log.lexical_only,
-        "error": log.error,
-    });
+    let ts_ms = now_ms();
+    let event = IndexUsageEvent {
+        mode: log.mode.to_string(),
+        verb: log.verb.to_string(),
+        repo: log.repo.display().to_string(),
+        ok: Some(log.error.is_none()),
+        files_processed: log.files_processed,
+        chunks_created: log.chunks_created,
+        duration_ms: log.duration_ms,
+        lexical_only: log.lexical_only,
+        error: log.error.map(str::to_string),
+        partial: log.partial,
+        v: env!("CARGO_PKG_VERSION").to_string(),
+        ts_ms,
+        ts: iso_utc_from_ms(ts_ms),
+    };
+    append_typed_event(&event, "index");
+}
+
+fn append_typed_event(event: &impl Serialize, event_type: &str) {
+    let Ok(mut value) = serde_json::to_value(event) else {
+        tracing::warn!("usage event serialization failed");
+        eprintln!("sindexer: usage event serialization failed");
+        return;
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("event".into(), json!(event_type));
+    }
     append_event(value);
 }
 
@@ -167,7 +341,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn append_event(mut value: Value) {
+fn append_event(value: Value) {
     // Test binaries must never write the real usage log: integration-style
     // tests call search/index with tempdir repos and mock servers, and their
     // synthetic events would corrupt the token-savings data. Explicit
@@ -179,24 +353,73 @@ fn append_event(mut value: Value) {
     let Some(path) = usage_log_path() else {
         return;
     };
+    if let Err(err) = append_event_to(&path, value, USAGE_LOG_ROTATE_BYTES) {
+        warn_append_failure(&path, &err, "usage log append failed");
+    }
+}
+
+fn warn_append_failure(path: &Path, err: impl std::fmt::Display, message: &str) {
+    tracing::warn!(error = %err, path = %path.display(), message);
+    // A subscriber can be installed but dynamically filtered above warn, in
+    // which case `tracing::warn!` drops the event. stderr always surfaces it.
+    eprintln!("sindexer: {message} ({}): {err}", path.display());
+}
+
+/// Append one event line, rotating `path` to `path.1` first when the
+/// existing log exceeds `rotate_bytes` (one rotated generation is kept).
+/// `append_event` always passes [`USAGE_LOG_ROTATE_BYTES`]; the parameter
+/// exists so tests can rotate against a tiny threshold.
+pub fn append_event_to(path: &Path, mut value: Value, rotate_bytes: u64) -> std::io::Result<()> {
+    // Rotation, replacement of `.1`, and the append must be atomic relative
+    // to concurrent callers in this process; otherwise a racing append can
+    // rotate or truncate the just-created `.1` generation.
+    static APPEND_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    let _append_guard = APPEND_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ts_ms = now_ms();
     if let Some(object) = value.as_object_mut() {
-        object.insert("v".into(), json!(env!("CARGO_PKG_VERSION")));
-        object.insert("ts_ms".into(), json!(ts_ms));
-        object.insert("ts".into(), json!(iso_utc_from_ms(ts_ms)));
+        object
+            .entry("v")
+            .or_insert_with(|| json!(env!("CARGO_PKG_VERSION")));
+        object.entry("ts_ms").or_insert(json!(ts_ms));
+        object
+            .entry("ts")
+            .or_insert_with(|| json!(iso_utc_from_ms(ts_ms)));
     }
     let mut line = value.to_string();
     line.push('\n');
-    let write = || -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(line.as_bytes())
-    };
-    if let Err(err) = write() {
-        tracing::debug!(error = %err, path = %path.display(), "usage log append failed");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    rotate_if_oversized(path, rotate_bytes)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(line.as_bytes())
+}
+
+fn rotate_if_oversized(path: &Path, rotate_bytes: u64) -> std::io::Result<()> {
+    let size = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if size <= rotate_bytes {
+        return Ok(());
+    }
+    let rotated = rotated_log_path(path);
+    if rotated.exists() {
+        std::fs::remove_file(&rotated)?;
+    }
+    std::fs::rename(path, &rotated)
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(".1");
+    path.with_file_name(name)
 }
 
 pub fn now_ms() -> u64 {
@@ -406,8 +629,21 @@ pub fn report_json(filter: &UsageFilter) -> Value {
         output_bytes: u64,
         hit_file_bytes: u64,
     }
+    /// Aggregates fleet-specific fields; events without them (single-repo
+    /// searches) never touch these counters.
+    #[derive(Default)]
+    struct FleetTotals {
+        searches: u64,
+        roots_searched: u64,
+        roots_skipped_unindexed: u64,
+        degraded: u64,
+        backend_errors: u64,
+        embed_ms: u64,
+        search_ms: u64,
+    }
 
     let mut totals = Totals::default();
+    let mut fleet = FleetTotals::default();
     let mut per_repo: BTreeMap<String, RepoTotals> = BTreeMap::new();
     let mut first_ms: Option<u64> = None;
     let mut last_ms: Option<u64> = None;
@@ -456,6 +692,26 @@ pub fn report_json(filter: &UsageFilter) -> Value {
                     .get("duration_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                if event.get("roots_searched").is_some() {
+                    fleet.searches += 1;
+                    fleet.roots_searched += event_u64(event, "roots_searched");
+                    fleet.roots_skipped_unindexed += event_u64(event, "roots_skipped_unindexed");
+                    fleet.embed_ms += event_u64(event, "embed_ms");
+                    fleet.search_ms += event_u64(event, "search_ms");
+                    if event.get("degraded").and_then(Value::as_bool) == Some(true) {
+                        fleet.degraded += 1;
+                    }
+                    fleet.backend_errors += event
+                        .get("backend_error_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| {
+                            event
+                                .get("backend_errors")
+                                .and_then(Value::as_array)
+                                .map(Vec::len)
+                                .unwrap_or(0) as u64
+                        });
+                }
                 if !error {
                     output_bytes_samples.push(output);
                     saved_all_samples.push(hit_bytes.saturating_sub(output));
@@ -518,7 +774,7 @@ pub fn report_json(filter: &UsageFilter) -> Value {
         )
     });
 
-    json!({
+    let mut report = json!({
         "log_path": path.display().to_string(),
         "log_exists": path.exists(),
         "events": {
@@ -567,7 +823,23 @@ pub fn report_json(filter: &UsageFilter) -> Value {
         },
         "per_repo": per_repo_values,
         "methodology": METHODOLOGY,
-    })
+    });
+    if fleet.searches > 0 {
+        report["fleet"] = json!({
+            "searches": fleet.searches,
+            "roots_searched": fleet.roots_searched,
+            "roots_skipped_unindexed": fleet.roots_skipped_unindexed,
+            "degraded": fleet.degraded,
+            "backend_errors": fleet.backend_errors,
+            "embed_ms_total": fleet.embed_ms,
+            "search_ms_total": fleet.search_ms,
+        });
+    }
+    report
+}
+
+fn event_u64(event: &Value, key: &str) -> u64 {
+    event.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
 /// Nearest-rank-ish percentile of a sample set; consumes and sorts it.
@@ -637,7 +909,7 @@ pub fn render_human(report: &Value) -> String {
         ));
     }
     if let Some(searches) = report.get("searches") {
-        let get = |key: &str| searches.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let get = |key: &str| event_u64(searches, key);
         out.push_str(&format!(
             "searches {} (cli {}, mcp {})   zero-result {}   errors {}\n",
             get("total"),
@@ -736,6 +1008,22 @@ pub fn render_human(report: &Value) -> String {
                 fmt_duration(get("duration_ms_total")),
             ));
         }
+    }
+    if let Some(fleet) = report.get("fleet") {
+        let get = |key: &str| event_u64(fleet, key);
+        out.push_str(&format!(
+            "\nfleet    {} searches   roots searched {}   unindexed skipped {}   degraded {}   backend errors {}\n",
+            get("searches"),
+            get("roots_searched"),
+            get("roots_skipped_unindexed"),
+            get("degraded"),
+            get("backend_errors"),
+        ));
+        out.push_str(&format!(
+            "         embed {} total   search {} total\n",
+            fmt_duration(get("embed_ms_total")),
+            fmt_duration(get("search_ms_total")),
+        ));
     }
     if let Some(methodology) = report.get("methodology").and_then(Value::as_str) {
         out.push_str(&format!("\nmethodology: {methodology}\n"));
@@ -948,6 +1236,7 @@ mod tests {
             },
             output_bytes: 400,
             error: None,
+            fleet: None,
         });
         log_search(SearchLog {
             mode: "mcp",
@@ -958,6 +1247,7 @@ mod tests {
             metrics: HitMetrics::default(),
             output_bytes: 60,
             error: None,
+            fleet: None,
         });
         log_search(SearchLog {
             mode: "cli",
@@ -968,16 +1258,18 @@ mod tests {
             metrics: HitMetrics::default(),
             output_bytes: 0,
             error: Some("collection missing"),
+            fleet: None,
         });
         log_index(IndexLog {
             mode: "cli",
             verb: "update",
             repo: Path::new("/repo/alpha"),
-            files_processed: 12,
-            chunks_created: 34,
+            files_processed: Some(12),
+            chunks_created: Some(34),
             duration_ms: 500,
             lexical_only: false,
             error: None,
+            partial: None,
         });
 
         let contents = fs::read_to_string(&log_path).unwrap();
@@ -1043,8 +1335,301 @@ mod tests {
             metrics: HitMetrics::default(),
             output_bytes: 0,
             error: None,
+            fleet: None,
         });
         assert!(!Path::new("/repo").join("usage.jsonl").exists());
+    }
+
+    #[test]
+    fn test_log_search_writes_fleet_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("usage.jsonl");
+        let _guard = EnvVarGuard::set(USAGE_LOG_ENV, log_path.to_str().unwrap());
+
+        let backend_errors = (0..10)
+            .map(|index| format!("root {index}: vector backend failed"))
+            .collect::<Vec<_>>();
+        log_search(SearchLog {
+            mode: "cli",
+            repo: Path::new("<fleet>"),
+            query: "fleet telemetry",
+            limit: 10,
+            duration_ms: 120,
+            metrics: HitMetrics {
+                results: 7,
+                excerpt_chars: 700,
+                hit_files: 3,
+                hit_file_bytes: 9_000,
+                top_hit_file_bytes: 5_000,
+            },
+            output_bytes: 800,
+            error: None,
+            fleet: Some(FleetLog {
+                roots_searched: 4,
+                roots_skipped_unindexed: 2,
+                embed_ms: 55,
+                search_ms: 65,
+                degraded: true,
+                backend_errors: &backend_errors,
+            }),
+        });
+
+        let line = fs::read_to_string(&log_path).unwrap();
+        let event: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(event["hit_files"], 3);
+        assert_eq!(event["hit_file_bytes"], 9_000);
+        assert_eq!(event["top_hit_file_bytes"], 5_000);
+        assert_eq!(event["roots_searched"], 4);
+        assert_eq!(event["roots_skipped_unindexed"], 2);
+        assert_eq!(event["embed_ms"], 55);
+        assert_eq!(event["search_ms"], 65);
+        assert_eq!(event["degraded"], true);
+        assert_eq!(event["backend_error_count"], 10);
+        let errors = event["backend_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), MAX_FLEET_BACKEND_ERRORS);
+        assert_eq!(
+            errors,
+            &backend_errors[..MAX_FLEET_BACKEND_ERRORS]
+                .iter()
+                .map(|error| Value::String(error.clone()))
+                .collect::<Vec<_>>()
+        );
+
+        let report = report_json(&UsageFilter::default());
+        assert_eq!(report["fleet"]["searches"], 1);
+        assert_eq!(report["fleet"]["roots_searched"], 4);
+        assert_eq!(report["fleet"]["roots_skipped_unindexed"], 2);
+        assert_eq!(report["fleet"]["degraded"], 1);
+        assert_eq!(report["fleet"]["backend_errors"], 10);
+        assert_eq!(report["fleet"]["embed_ms_total"], 55);
+        assert_eq!(report["fleet"]["search_ms_total"], 65);
+        let human = render_human(&report);
+        assert!(human.contains("roots searched 4"));
+        assert!(human.contains("unindexed skipped 2"));
+    }
+
+    #[test]
+    fn test_fleet_search_error_writes_zero_root_fleet_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("usage.jsonl");
+        let _guard = EnvVarGuard::set(USAGE_LOG_ENV, log_path.to_str().unwrap());
+
+        let error = crate::fleet::FleetSearchError {
+            backend_errors: vec![
+                "root-a (/tmp/a): vector backend unavailable".to_string(),
+                "root-b (/tmp/b): lexical backend unavailable".to_string(),
+            ],
+            roots_searched: 0,
+            roots_skipped: 2,
+            roots_skipped_unindexed: 1,
+            embed_ms: 12,
+            search_ms: 18,
+        };
+        let fleet = FleetLog::from_error(&error);
+        assert_eq!(fleet.roots_searched, 0);
+        assert_eq!(fleet.roots_skipped_unindexed, 1);
+        assert!(fleet.degraded);
+        assert_eq!(fleet.backend_errors.len(), 2);
+
+        log_search(SearchLog {
+            mode: "cli",
+            repo: Path::new("<fleet>"),
+            query: "failed fleet",
+            limit: 5,
+            duration_ms: 40,
+            metrics: HitMetrics::default(),
+            output_bytes: 0,
+            error: Some("fleet search failed (roots_searched=0, roots_skipped=2)"),
+            fleet: Some(fleet),
+        });
+
+        let event: Value =
+            serde_json::from_str(fs::read_to_string(&log_path).unwrap().trim()).unwrap();
+        assert_eq!(event["roots_searched"], 0);
+        assert_eq!(event["degraded"], true);
+        assert_eq!(event["backend_error_count"], 2);
+        let report = report_json(&UsageFilter::default());
+        assert_eq!(report["fleet"]["searches"], 1);
+        assert_eq!(report["fleet"]["roots_searched"], 0);
+        assert_eq!(report["fleet"]["roots_skipped_unindexed"], 1);
+        assert_eq!(report["fleet"]["degraded"], 1);
+        assert_eq!(report["fleet"]["backend_errors"], 2);
+    }
+
+    #[test]
+    fn test_fleet_event_without_backend_errors_has_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("usage.jsonl");
+        let _guard = EnvVarGuard::set(USAGE_LOG_ENV, log_path.to_str().unwrap());
+        log_search(SearchLog {
+            mode: "cli",
+            repo: Path::new("<fleet>"),
+            query: "clean",
+            limit: 5,
+            duration_ms: 10,
+            metrics: HitMetrics::default(),
+            output_bytes: 10,
+            error: None,
+            fleet: Some(FleetLog {
+                roots_searched: 1,
+                roots_skipped_unindexed: 0,
+                embed_ms: 5,
+                search_ms: 5,
+                degraded: false,
+                backend_errors: &[],
+            }),
+        });
+        let event: Value =
+            serde_json::from_str(fs::read_to_string(&log_path).unwrap().trim()).unwrap();
+        assert_eq!(event["backend_errors"], json!([]));
+        assert_eq!(event["backend_error_count"], 0);
+        assert_eq!(event["degraded"], false);
+    }
+
+    #[test]
+    fn test_legacy_events_deserialize_without_fleet_fields() {
+        let legacy_search = r#"{"event":"search","mode":"cli","repo":"/repo/alpha","query":"q","limit":5,"results":3,"excerpt_chars":300,"hit_files":2,"hit_file_bytes":8000,"top_hit_file_bytes":4000,"output_bytes":400,"duration_ms":42,"error":null,"v":"0.1.0","ts_ms":1789000000000,"ts":"2026-09-10T00:26:40Z"}"#;
+        let legacy_index = r#"{"event":"index","mode":"cli","verb":"index","repo":"/repo/alpha","files_processed":2,"chunks_created":9,"duration_ms":100,"lexical_only":true,"error":null,"v":"0.1.0","ts_ms":1789000000000,"ts":"2026-09-10T00:26:40Z"}"#;
+        match serde_json::from_str::<UsageEvent>(legacy_search).unwrap() {
+            UsageEvent::Search(event) => {
+                assert_eq!(event.roots_searched, None);
+                assert_eq!(event.roots_skipped_unindexed, None);
+                assert_eq!(event.embed_ms, None);
+                assert_eq!(event.search_ms, None);
+                assert_eq!(event.degraded, None);
+                assert_eq!(event.backend_error_count, None);
+                assert_eq!(event.backend_errors, None);
+                assert_eq!(event.hit_file_bytes, 8_000);
+            }
+            other => panic!("expected search event, got {other:?}"),
+        }
+        match serde_json::from_str::<UsageEvent>(legacy_index).unwrap() {
+            UsageEvent::Index(event) => {
+                assert_eq!(event.partial, None);
+                assert_eq!(event.files_processed, Some(2));
+            }
+            other => panic!("expected index event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_failed_index_event_records_ok_false_and_partial_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("usage.jsonl");
+        let _guard = EnvVarGuard::set(USAGE_LOG_ENV, log_path.to_str().unwrap());
+
+        log_index(IndexLog {
+            mode: "cli",
+            verb: "index",
+            repo: Path::new("/repo/broken"),
+            files_processed: None,
+            chunks_created: None,
+            duration_ms: 250,
+            lexical_only: false,
+            error: Some("Streaming index failed after inserting 4 vectors: boom"),
+            partial: Some(IndexPartialCounts {
+                files_processed: Some(6),
+                chunks_created: Some(12),
+                embeddings_generated: Some(12),
+                vectors_inserted: Some(4),
+            }),
+        });
+
+        let line = fs::read_to_string(&log_path).unwrap();
+        let event: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(event["ok"], false);
+        assert_eq!(
+            event["error"],
+            "Streaming index failed after inserting 4 vectors: boom"
+        );
+        assert!(event.get("files_processed").is_none());
+        assert!(event.get("chunks_created").is_none());
+        assert_eq!(event["partial"]["files_processed"], 6);
+        assert_eq!(event["partial"]["chunks_created"], 12);
+        assert_eq!(event["partial"]["embeddings_generated"], 12);
+        assert_eq!(event["partial"]["vectors_inserted"], 4);
+
+        let UsageEvent::Index(parsed) = serde_json::from_str::<UsageEvent>(line.trim()).unwrap()
+        else {
+            panic!("expected index event");
+        };
+        assert_eq!(parsed.ok, Some(false));
+        assert_eq!(parsed.partial.unwrap().vectors_inserted, Some(4));
+    }
+
+    #[test]
+    fn test_successful_index_event_records_ok_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("usage.jsonl");
+        let _guard = EnvVarGuard::set(USAGE_LOG_ENV, log_path.to_str().unwrap());
+
+        log_index(IndexLog {
+            mode: "cli",
+            verb: "update",
+            repo: Path::new("/repo/healthy"),
+            files_processed: Some(3),
+            chunks_created: Some(7),
+            duration_ms: 25,
+            lexical_only: true,
+            error: None,
+            partial: None,
+        });
+
+        let event: Value =
+            serde_json::from_str(fs::read_to_string(&log_path).unwrap().trim()).unwrap();
+        assert_eq!(event["ok"], true);
+        assert_eq!(event["error"], Value::Null);
+    }
+
+    #[test]
+    fn test_append_rotates_oversized_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("sindexer.jsonl");
+        let rotated = dir.path().join("sindexer.jsonl.1");
+        let big = json!({"event": "search", "note": "x".repeat(200)});
+        append_event_to(&log_path, big.clone(), 100).unwrap();
+        assert!(!rotated.exists());
+        assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 1);
+        append_event_to(&log_path, big, 100).unwrap();
+        // The second append saw the log over the threshold and rotated it:
+        // the first line moved to `.1` and the current log restarts fresh.
+        assert!(rotated.exists());
+        assert_eq!(fs::read_to_string(&rotated).unwrap().lines().count(), 1);
+        assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn test_exact_rotation_boundary_does_not_rotate_and_replaces_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("sindexer.jsonl");
+        let rotated = dir.path().join("sindexer.jsonl.1");
+        let line = json!({"event": "search", "note": "x"});
+        let line_bytes = line.to_string().len() as u64 + 1;
+
+        append_event_to(&log_path, line.clone(), line_bytes).unwrap();
+        assert!(!rotated.exists());
+
+        let old_generation = json!({"event": "search", "note": "old-generation"});
+        append_event_to(&rotated, old_generation, u64::MAX).unwrap();
+        append_event_to(&log_path, line, line_bytes).unwrap();
+        assert!(rotated.exists());
+        let rotated_value: Value =
+            serde_json::from_str(fs::read_to_string(&rotated).unwrap().trim()).unwrap();
+        assert_eq!(rotated_value["note"], "x");
+        assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn test_append_keeps_log_under_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("sindexer.jsonl");
+        let rotated = dir.path().join("sindexer.jsonl.1");
+        let small = json!({"event": "search", "note": "tiny"});
+        for _ in 0..3 {
+            append_event_to(&log_path, small.clone(), 10 * 1024 * 1024).unwrap();
+        }
+        assert!(!rotated.exists());
+        assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 3);
     }
 
     #[test]

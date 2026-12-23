@@ -252,25 +252,30 @@ async fn cmd_index(path: &Path, force: bool) -> Result<i32> {
                 mode: "cli",
                 verb: "index",
                 repo: path,
-                files_processed: result.files_processed,
-                chunks_created: result.chunks_created,
+                files_processed: Some(result.files_processed),
+                chunks_created: Some(result.chunks_created),
                 duration_ms,
                 lexical_only: result.lexical_only,
                 error: None,
+                partial: None,
             });
             Ok(0)
         }
         Err(err) => {
             let message = err.to_string();
+            let partial = err
+                .downcast_ref::<indexer::IndexRunError>()
+                .map(|run_error| run_error.progress);
             usage::log_index(IndexLog {
                 mode: "cli",
                 verb: "index",
                 repo: path,
-                files_processed: 0,
-                chunks_created: 0,
+                files_processed: None,
+                chunks_created: None,
                 duration_ms,
                 lexical_only: false,
                 error: Some(&message),
+                partial,
             });
             Err(err)
         }
@@ -302,25 +307,30 @@ async fn cmd_update(path: &Path) -> Result<i32> {
                 mode: "cli",
                 verb: "update",
                 repo: path,
-                files_processed: result.files_processed,
-                chunks_created: result.chunks_created,
+                files_processed: Some(result.files_processed),
+                chunks_created: Some(result.chunks_created),
                 duration_ms,
                 lexical_only: result.lexical_only,
                 error: None,
+                partial: None,
             });
             Ok(0)
         }
         Err(err) => {
             let message = err.to_string();
+            let partial = err
+                .downcast_ref::<indexer::IndexRunError>()
+                .map(|run_error| run_error.progress);
             usage::log_index(IndexLog {
                 mode: "cli",
                 verb: "update",
                 repo: path,
-                files_processed: 0,
-                chunks_created: 0,
+                files_processed: None,
+                chunks_created: None,
                 duration_ms,
                 lexical_only: false,
                 error: Some(&message),
+                partial,
             });
             Err(err)
         }
@@ -352,6 +362,7 @@ async fn cmd_search(
                 metrics,
                 output_bytes,
                 error: None,
+                fleet: None,
             });
             Ok(0)
         }
@@ -366,6 +377,7 @@ async fn cmd_search(
                 metrics: HitMetrics::default(),
                 output_bytes: 0,
                 error: Some(&message),
+                fleet: None,
             });
             Err(err)
         }
@@ -492,22 +504,18 @@ async fn cmd_fleet_search(
                 query,
                 limit,
                 duration_ms,
-                metrics: HitMetrics {
-                    results: fleet_results.results.len(),
-                    excerpt_chars: fleet_results
-                        .results
-                        .iter()
-                        .map(|hit| hit.content.chars().count())
-                        .sum(),
-                    ..HitMetrics::default()
-                },
+                metrics: crate::fleet::measure_fleet_hits(&fleet_results.results),
                 output_bytes: payload.len(),
                 error: None,
+                fleet: Some(usage::FleetLog::from_results(&fleet_results)),
             });
             Ok(0)
         }
         Err(err) => {
             let message = err.to_string();
+            let fleet = err
+                .downcast_ref::<crate::fleet::FleetSearchError>()
+                .map(usage::FleetLog::from_error);
             usage::log_search(SearchLog {
                 mode: "cli",
                 repo: Path::new("<fleet>"),
@@ -517,6 +525,7 @@ async fn cmd_fleet_search(
                 metrics: HitMetrics::default(),
                 output_bytes: 0,
                 error: Some(&message),
+                fleet,
             });
             Err(err)
         }
@@ -1007,6 +1016,7 @@ pub async fn run(args: &[String]) -> Result<i32> {
                         metrics: HitMetrics::default(),
                         output_bytes: 0,
                         error: Some(&message),
+                        fleet: None,
                     });
                     return Err(err);
                 }
