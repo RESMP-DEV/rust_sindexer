@@ -23,11 +23,12 @@ use tokio::task;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, info};
 
-use super::hybrid::{fuse_hybrid_hits, HybridFusionOptions, HybridHit};
+use super::hybrid::{HybridFusionOptions, HybridHit};
 use super::indexer::{
     self, can_apply_live_rows, checked_live_row_count, should_request_live_rows, IndexerState,
 };
 use super::state::{create_default_shared_state, SharedState};
+use crate::cli::{combine_backend_hits, BackendState};
 use crate::lexical::LexicalIndex;
 use crate::types::{IndexState, IndexStatus};
 use crate::vectordb::collection_name_from_path;
@@ -66,6 +67,10 @@ pub struct SearchCodeParams {
     /// Optional file extensions to include in the results (e.g. ["rs", "py"]).
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Return surviving hits with degraded=true instead of failing when a
+    /// backend is missing or failed.
+    #[serde(default)]
+    pub allow_degraded: bool,
 }
 
 fn default_limit() -> u32 {
@@ -214,6 +219,11 @@ pub struct SearchResults {
     pub results: Vec<SearchResultItem>,
     /// Number of results returned.
     pub count: usize,
+    /// True when a backend was missing or failed and surviving hits were
+    /// returned because `allow_degraded` was set.
+    pub degraded: bool,
+    /// Every failed or disabled backend recorded during the search.
+    pub backend_errors: Vec<String>,
 }
 
 /// Result of clearing an index.
@@ -604,51 +614,68 @@ impl CodebaseTools {
 
         let collection = collection_name_from_path(&path);
         let vector_hits = if self.state.embedder.is_enabled() {
-            self.state
+            match self
+                .state
                 .search(&collection, &params.query, params.limit as usize)
                 .await
-                .map_err(|err| McpError::internal_error(err.to_string(), None))?
-                .into_iter()
-                .map(|result| HybridHit {
-                    chunk: result.chunk,
-                    score: result.score,
-                })
-                .collect::<Vec<_>>()
+            {
+                Ok(results) => BackendState::Available(
+                    results
+                        .into_iter()
+                        .map(|result| HybridHit {
+                            chunk: result.chunk,
+                            score: result.score,
+                        })
+                        .collect(),
+                ),
+                Err(err) => BackendState::Failed(err),
+            }
         } else {
-            Vec::new()
+            BackendState::Disabled
         };
         let lexical_path = path.clone();
         let lexical_query = params.query.clone();
         let lexical_limit = params.limit as usize;
-        let lexical_hits = task::spawn_blocking(move || -> anyhow::Result<Vec<HybridHit>> {
-            if !LexicalIndex::exists(&lexical_path)? {
-                return Ok(Vec::new());
-            }
-
-            let lexical_index = LexicalIndex::open(&lexical_path)?;
-            let mut hits = lexical_index.search(&lexical_query, lexical_limit)?;
-            for hit in &mut hits {
-                if hit.chunk.file_path.as_os_str().is_empty() {
-                    hit.chunk.file_path = lexical_path.join(&hit.chunk.relative_path);
+        let lexical_hits =
+            match task::spawn_blocking(move || -> anyhow::Result<Option<Vec<HybridHit>>> {
+                if !LexicalIndex::exists(&lexical_path)? {
+                    return Ok(None);
                 }
-            }
-            Ok(hits)
-        })
-        .await
-        .map_err(|err| {
-            McpError::internal_error(format!("Failed to join lexical search task: {err}"), None)
-        })?
-        .map_err(|err| {
-            McpError::internal_error(format!("Failed to search lexical index: {err}"), None)
-        })?;
+
+                let lexical_index = LexicalIndex::open(&lexical_path)?;
+                let mut hits = lexical_index.search(&lexical_query, lexical_limit)?;
+                for hit in &mut hits {
+                    if hit.chunk.file_path.as_os_str().is_empty() {
+                        hit.chunk.file_path = lexical_path.join(&hit.chunk.relative_path);
+                    }
+                }
+                Ok(Some(hits))
+            })
+            .await
+            {
+                Ok(Ok(Some(hits))) => BackendState::Available(hits),
+                Ok(Ok(None)) => BackendState::Disabled,
+                Ok(Err(err)) => BackendState::Failed(err.context("lexical search failed")),
+                Err(err) => BackendState::Failed(anyhow::anyhow!(
+                    "failed to join lexical search task: {err}"
+                )),
+            };
         let options = HybridFusionOptions {
             limit: params.limit as usize,
             extension_filter: params.extensions.clone(),
         };
-        let fused_hits = fuse_hybrid_hits(&params.query, vector_hits, lexical_hits, &options);
-        let metrics = crate::usage::measure_hits(&path, &fused_hits);
+        let combined = combine_backend_hits(
+            vector_hits,
+            lexical_hits,
+            &params.query,
+            &options,
+            params.allow_degraded,
+        )
+        .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        let metrics = crate::usage::measure_hits(&path, &combined.hits);
 
-        let results = fused_hits
+        let results = combined
+            .hits
             .into_iter()
             .map(|result| SearchResultItem {
                 file_path: result.chunk.file_path,
@@ -665,6 +692,8 @@ impl CodebaseTools {
             SearchResults {
                 count: results.len(),
                 results,
+                degraded: combined.degraded,
+                backend_errors: combined.backend_errors,
             },
             path,
             metrics,
@@ -694,10 +723,52 @@ impl CodebaseTools {
         }
 
         let mut status = self.state.get_status(&path);
-        if should_request_live_rows(&status) {
+        {
+            let request_live_rows = should_request_live_rows(&status);
+            let claims_persisted_vectors =
+                status.status == IndexState::Completed && status.vectors_inserted > 0;
+            if !request_live_rows && !claims_persisted_vectors {
+                return Ok(Json(status));
+            }
+
             let requested_from_idle = status.status == IndexState::Idle;
             let collection = collection_name_from_path(&path);
-            if let Ok(stats) = self.state.vector_store.collection_stats(&collection).await {
+            let exists = self
+                .state
+                .vector_store
+                .has_collection(&collection)
+                .await
+                .map_err(|err| {
+                    McpError::internal_error(
+                        format!(
+                            "failed to check collection {collection} for live row count: {err}"
+                        ),
+                        None,
+                    )
+                })?;
+            if !exists {
+                let mut status = self.state.get_status(&path);
+                let claims_persisted_vectors =
+                    status.status == IndexState::Completed && status.vectors_inserted > 0;
+                if claims_persisted_vectors {
+                    status = IndexStatus::default();
+                }
+                return Ok(Json(status));
+            }
+            if should_request_live_rows(&status) {
+                let stats = self
+                    .state
+                    .vector_store
+                    .collection_stats(&collection)
+                    .await
+                    .map_err(|err| {
+                        McpError::internal_error(
+                            format!(
+                                "failed to read live row count for collection {collection}: {err}"
+                            ),
+                            None,
+                        )
+                    })?;
                 let live_rows = checked_live_row_count(stats.row_count);
                 status = self.state.get_status(&path);
                 if live_rows > 0
@@ -804,8 +875,13 @@ impl CodebaseTools {
                 .vector_store
                 .collection_stats(name)
                 .await
-                .map(|s| s.row_count)
-                .unwrap_or(0);
+                .map_err(|err| {
+                    McpError::internal_error(
+                        format!("failed to read stats for collection {name}: {err}"),
+                        None,
+                    )
+                })?
+                .row_count;
             collections.push(CollectionInfo {
                 name: name.clone(),
                 row_count,
@@ -895,6 +971,7 @@ mod tests {
     use std::io;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::Mutex;
 
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -908,6 +985,7 @@ mod tests {
     use crate::mcp::state::create_shared_state_with_components;
     use crate::splitter::{CodeSplitter, Config as SplitterConfig};
     use crate::walker::CodeWalker;
+    use serde_json::json;
 
     struct MockHttpServer {
         base_url: String,
@@ -992,6 +1070,78 @@ mod tests {
         }
     }
 
+    async fn spawn_stateful_milvus_status_server() -> MockHttpServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let has_collection = Arc::new(Mutex::new(false));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let accept =
+                    tokio::time::timeout(MOCK_SERVER_IDLE_TIMEOUT, listener.accept()).await;
+                let Ok(Ok((mut stream, _))) = accept else {
+                    break;
+                };
+
+                let request = read_http_request(&mut stream).await.unwrap();
+                let request_line = request.lines().next().unwrap_or_default();
+                let response_body = if request_line.contains("/v2/vectordb/collections/has") {
+                    json!({"code": 0, "data": {"has": *has_collection.lock().unwrap()}})
+                } else if request_line.contains("/v2/vectordb/collections/create") {
+                    *has_collection.lock().unwrap() = true;
+                    json!({"code": 0})
+                } else if request_line.contains("/v2/vectordb/entities/insert")
+                    || request_line.contains("/v2/vectordb/entities/upsert")
+                    || request_line.contains("/v2/vectordb/entities/delete")
+                {
+                    json!({"code": 0})
+                } else if request_line.contains("/v2/vectordb/collections/get_stats") {
+                    json!({"code": 0, "data": {"rowCount": 0}})
+                } else {
+                    json!({"code": 404, "message": "not found"})
+                };
+                let body = response_body.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        MockHttpServer {
+            base_url: format!("http://{addr}"),
+            handle,
+        }
+    }
+
+    async fn spawn_delayed_has_collection_server(delay: Duration) -> MockHttpServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(MOCK_SERVER_IDLE_TIMEOUT, listener.accept()).await
+            else {
+                return;
+            };
+            tokio::time::sleep(delay).await;
+            let _ = read_http_request(&mut stream).await;
+            let body = json!({"code": 0, "data": {"has": false}}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        MockHttpServer {
+            base_url: format!("http://{addr}"),
+            handle,
+        }
+    }
+
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> io::Result<String> {
         let mut buffer = Vec::new();
         let mut temp = [0_u8; 1024];
@@ -1064,6 +1214,7 @@ mod tests {
         let params: SearchCodeParams = serde_json::from_str(json).unwrap();
         assert_eq!(params.limit, 10);
         assert!(params.extensions.is_empty());
+        assert!(!params.allow_degraded);
     }
 
     #[test]
@@ -1137,11 +1288,14 @@ mod tests {
                 query: "main function".to_string(),
                 limit: 2,
                 extensions: Vec::new(),
+                allow_degraded: true,
             }))
             .await
             .unwrap();
 
         assert_eq!(results.count, 2);
+        assert!(results.degraded);
+        assert!(!results.backend_errors.is_empty());
         assert_eq!(
             results.results[0].file_path,
             PathBuf::from("/repo/src/main.rs")
@@ -1164,6 +1318,7 @@ mod tests {
                 query: "main function".to_string(),
                 limit: 0,
                 extensions: Vec::new(),
+                allow_degraded: false,
             }))
             .await
         {
@@ -1184,6 +1339,7 @@ mod tests {
                 query: "main function".to_string(),
                 limit: 10,
                 extensions: Vec::new(),
+                allow_degraded: false,
             }))
             .await
         {
@@ -1225,11 +1381,14 @@ mod tests {
                 query: "calculate_score".to_string(),
                 limit: 5,
                 extensions: Vec::new(),
+                allow_degraded: true,
             }))
             .await
             .unwrap();
 
         assert_eq!(results.count, 1);
+        assert!(results.degraded);
+        assert_eq!(results.backend_errors, vec!["vector backend disabled"]);
         assert_eq!(results.results[0].relative_path, "src/lib.rs");
         assert_eq!(
             results.results[0].file_path,
@@ -1239,45 +1398,495 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_index_codebase_updates_shared_status() {
+    async fn test_search_code_fails_closed_when_vector_backend_disabled() {
+        let repo_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let _cache_guard = set_test_cache_dir_async(cache_dir.path()).await;
+        let lexical_index = LexicalIndex::create(repo_dir.path()).unwrap();
+        lexical_index
+            .insert_chunks(&[crate::types::CodeChunk {
+                id: "chunk-lexical".to_string(),
+                content: "fn calculate_score(value: i32) -> i32 { value + 1 }".to_string(),
+                file_path: repo_dir.path().join("src/lib.rs"),
+                relative_path: "src/lib.rs".to_string(),
+                start_line: 1,
+                end_line: 1,
+                language: "rust".to_string(),
+            }])
+            .unwrap();
+
+        let tools = CodebaseTools::with_state(create_shared_state_with_components(
+            Config::default(),
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Local(crate::vectordb::LocalStore::new()),
+        ));
+
+        let err = match tools
+            .search_code(Parameters(SearchCodeParams {
+                path: repo_dir.path().to_string_lossy().into_owned(),
+                query: "calculate_score".to_string(),
+                limit: 5,
+                extensions: Vec::new(),
+                allow_degraded: false,
+            }))
+            .await
+        {
+            Ok(_) => panic!("expected disabled vector backend to fail closed"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("vector backend disabled"));
+    }
+
+    #[tokio::test]
+    async fn test_search_code_fails_closed_when_lexical_index_missing() {
+        let milvus = spawn_mock_milvus_server(serde_json::json!({
+            "code": 0,
+            "data": [[
+                {
+                    "id": "chunk-1",
+                    "distance": 0.95,
+                    "content": "fn main() {}",
+                    "metadata": {
+                        "file_path": "/repo/src/main.rs",
+                        "relative_path": "src/main.rs",
+                        "start_line": 1,
+                        "end_line": 3,
+                        "language": "rust"
+                    }
+                }
+            ]]
+        }))
+        .await;
+        let embedding = spawn_mock_embedding_server(serde_json::json!({
+            "data": [{"embedding": [0.1, 0.2, 0.3]}],
+            "model": "test",
+            "usage": {"prompt_tokens": 5, "total_tokens": 5}
+        }))
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let config = Config {
+            embedding_url: embedding.base_url.clone(),
+            embedding_model: "test".to_string(),
+            milvus_url: milvus.base_url.clone(),
+            ..Config::default()
+        };
+        let tools = CodebaseTools::with_state(create_shared_state_with_components(
+            config.clone(),
+            crate::embedding::Embedder::Http(TestEmbeddingClient::new(
+                TestEmbeddingConfig::from_config(&config),
+            )),
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &config.milvus_url,
+                None,
+            )),
+        ));
+
+        let err = match tools
+            .search_code(Parameters(SearchCodeParams {
+                path: repo_dir.path().to_string_lossy().into_owned(),
+                query: "main function".to_string(),
+                limit: 2,
+                extensions: Vec::new(),
+                allow_degraded: false,
+            }))
+            .await
+        {
+            Ok(_) => panic!("expected missing lexical index to fail closed"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("lexical backend disabled"));
+        embedding.wait().await;
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_surfaces_stats_error() {
         let milvus = spawn_mock_json_server_map_with_limit(
             HashMap::from([
                 (
                     "/v2/vectordb/collections/has",
-                    serde_json::json!({
-                        "code": 0,
-                        "data": {"has": false}
-                    }),
-                ),
-                (
-                    "/v2/vectordb/collections/create",
-                    serde_json::json!({
-                        "code": 0
-                    }),
-                ),
-                (
-                    "/v2/vectordb/entities/insert",
-                    serde_json::json!({
-                        "code": 0
-                    }),
-                ),
-                (
-                    "/v2/vectordb/entities/delete",
-                    serde_json::json!({
-                        "code": 0
-                    }),
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
                 ),
                 (
                     "/v2/vectordb/collections/get_stats",
                     serde_json::json!({
-                        "code": 0,
-                        "data": {"rowCount": 0}
+                        "code": 500,
+                        "message": "stats backend down"
                     }),
                 ),
             ]),
-            9,
+            2,
         )
         .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let err = match tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: repo_dir.path().to_string_lossy().into_owned(),
+            }))
+            .await
+        {
+            Ok(_) => panic!("expected collection_stats error to surface"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("stats backend down"));
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_missing_collection_is_idle() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({"code": 0, "data": {"has": false}}),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: repo_dir.path().to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Idle);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_missing_collection_resets_stale_status() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({"code": 0, "data": {"has": false}}),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                total_files: 7,
+                processed_files: 7,
+                total_chunks: 48_999,
+                embeddings_generated: 48_999,
+                vectors_inserted: 48_999,
+                status: IndexState::Completed,
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Idle);
+        assert_eq!(status.total_files, 0);
+        assert_eq!(status.processed_files, 0);
+        assert_eq!(status.total_chunks, 0);
+        assert_eq!(status.embeddings_generated, 0);
+        assert_eq!(status.vectors_inserted, 0);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_preserves_indexing_when_collection_missing() {
+        let milvus = spawn_mock_json_server_map_with_limit(HashMap::new(), 0).await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                processed_files: 3,
+                status: IndexState::Indexing,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Indexing);
+        assert_eq!(status.processed_files, 3);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_preserves_failed_when_collection_missing() {
+        let milvus = spawn_mock_json_server_map_with_limit(HashMap::new(), 0).await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                status: IndexState::Failed,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Failed);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_rereads_status_after_collection_check() {
+        let milvus = spawn_delayed_has_collection_server(Duration::from_millis(150)).await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                vectors_inserted: 1,
+                status: IndexState::Completed,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state.clone());
+
+        let updater = tokio::spawn({
+            let state = state.clone();
+            let path = path.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                state.set_status(
+                    path,
+                    IndexStatus {
+                        total_files: 2,
+                        status: IndexState::Completed,
+                        ..IndexStatus::default()
+                    },
+                );
+            }
+        });
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        updater.await.unwrap();
+
+        assert_eq!(status.status, IndexState::Completed);
+        assert_eq!(status.total_files, 2);
+        assert_eq!(status.vectors_inserted, 0);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_preserves_lexical_completed_when_collection_missing() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({"code": 0, "data": {"has": false}}),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                total_files: 2,
+                processed_files: 2,
+                total_chunks: 1,
+                status: IndexState::Completed,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Completed);
+        assert_eq!(status.vectors_inserted, 0);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_surfaces_has_collection_error() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({
+                    "code": 500,
+                    "message": "has backend down"
+                }),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let err = match tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: repo_dir.path().to_string_lossy().into_owned(),
+            }))
+            .await
+        {
+            Ok(_) => panic!("expected has_collection error to surface"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("has backend down"));
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_list_collections_surfaces_stats_error() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/list",
+                    serde_json::json!({"code": 0, "data": ["code_chunks_test"]}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({"code": 500, "message": "stats backend down"}),
+                ),
+            ]),
+            2,
+        )
+        .await;
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let err = match tools
+            .list_collections(Parameters(ListCollectionsParams {}))
+            .await
+        {
+            Ok(_) => panic!("expected collection_stats error to surface"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("stats backend down"));
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_index_codebase_updates_shared_status() {
+        let milvus = spawn_stateful_milvus_status_server().await;
         let embedding = spawn_mock_embedding_server(serde_json::json!({
             "data": [{"embedding": [0.1, 0.2, 0.3]}],
             "model": "test",
@@ -1343,14 +1952,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_indexing_status_raises_stale_counters_from_live_rows() {
         let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([(
-                "/v2/vectordb/collections/get_stats",
-                serde_json::json!({
-                    "code": 0,
-                    "data": {"rowCount": 48999}
-                }),
-            )]),
-            1,
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/has",
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({
+                        "code": 0,
+                        "data": {"rowCount": 48999}
+                    }),
+                ),
+            ]),
+            2,
         )
         .await;
 
@@ -1398,14 +2013,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_indexing_status_does_not_lower_counters_during_stats_lag() {
         let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([(
-                "/v2/vectordb/collections/get_stats",
-                serde_json::json!({
-                    "code": 0,
-                    "data": {"rowCount": 47999}
-                }),
-            )]),
-            1,
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/has",
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({
+                        "code": 0,
+                        "data": {"rowCount": 47999}
+                    }),
+                ),
+            ]),
+            2,
         )
         .await;
 
@@ -1452,14 +2073,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_indexing_status_preserves_failed_status_when_live_rows_exist() {
         let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([(
-                "/v2/vectordb/collections/get_stats",
-                serde_json::json!({
-                    "code": 0,
-                    "data": {"rowCount": 48999}
-                }),
-            )]),
-            1,
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/has",
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({
+                        "code": 0,
+                        "data": {"rowCount": 48999}
+                    }),
+                ),
+            ]),
+            2,
         )
         .await;
 

@@ -201,15 +201,27 @@ async fn run_index_codebase(
     crate::exclusions::check_access(path, action)?;
     let start = Instant::now();
     let mut warnings = Vec::new();
-    let embeddings_enabled = state.embedder.is_enabled();
-    let previous_status_before_index = state.manifest_store.load_status(path).ok().flatten();
-
     {
         let status = state.indexing_status.read().await;
         if status.status == IndexState::Indexing && (!force || incremental_only) {
             anyhow::bail!("Indexing already in progress");
         }
     }
+    let embeddings_enabled = state.embedder.is_enabled();
+    let previous_status_before_index = if force {
+        None
+    } else {
+        match state.manifest_store.load_status(path) {
+            Ok(status) => status,
+            Err(error) => {
+                let mut status = state.indexing_status.write().await;
+                if status.status != IndexState::Indexing {
+                    status.status = IndexState::Failed;
+                }
+                return Err(error).context("Failed to load index status");
+            }
+        }
+    };
 
     {
         let mut status = state.indexing_status.write().await;
@@ -283,17 +295,25 @@ async fn run_index_codebase(
 
                 cached_fingerprints = Some(fingerprints);
 
-                if embeddings_enabled
-                    && !state.vector_store.has_collection(&collection_name).await?
-                {
-                    warn!(
-                        collection = %collection_name,
-                        "Scoped vector collection is missing; rebuilding this codebase index"
-                    );
-                    warnings.push(format!(
+                if embeddings_enabled {
+                    let collection_exists =
+                        match state.vector_store.has_collection(&collection_name).await {
+                            Ok(exists) => exists,
+                            Err(e) => {
+                                update_status_failed(state, path).await;
+                                return Err(e).context("Failed to check vector collection");
+                            }
+                        };
+                    if !collection_exists {
+                        warn!(
+                            collection = %collection_name,
+                            "Scoped vector collection is missing; rebuilding this codebase index"
+                        );
+                        warnings.push(format!(
                         "scoped vector collection {collection_name} was missing; rebuilt this codebase index"
                     ));
-                    full_reindex = true;
+                        full_reindex = true;
+                    }
                 }
 
                 if !full_reindex {
@@ -320,14 +340,21 @@ async fn run_index_codebase(
                 }
 
                 if diff.is_empty() && !full_reindex && !rebuild_lexical {
-                    let previous_status = previous_status_before_index.clone().unwrap_or_default();
+                    let previous_status = match &previous_status_before_index {
+                        Some(status) => status.clone(),
+                        None => IndexStatus::default(),
+                    };
                     let vectors_inserted = if embeddings_enabled {
                         if let Some(count) = completed_vector_count(&previous_status) {
                             count
                         } else {
-                            vector_row_count(state, &collection_name)
-                                .await
-                                .unwrap_or(previous_status.vectors_inserted)
+                            match vector_row_count(state, &collection_name).await {
+                                Ok(count) => count,
+                                Err(err) => {
+                                    update_status_failed(state, path).await;
+                                    return Err(err);
+                                }
+                            }
                         }
                     } else {
                         0
@@ -462,7 +489,13 @@ async fn run_index_codebase(
         }
 
         let vectors_inserted = if embeddings_enabled {
-            vector_row_count(state, &collection_name).await.unwrap_or(0)
+            match vector_row_count(state, &collection_name).await {
+                Ok(count) => count,
+                Err(err) => {
+                    update_status_failed(state, path).await;
+                    return Err(err);
+                }
+            }
         } else {
             0
         };
@@ -750,13 +783,45 @@ async fn run_index_codebase(
     };
     warnings.append(&mut embedding_warnings);
     if embeddings_enabled {
-        if let Some(row_count) = vector_row_count(state, &collection_name).await {
-            if full_reindex && row_count != vectors_inserted {
-                warnings.push(format!(
-                    "Vector store stats report {} rows after {} accepted inserts; preserving the insert response count",
-                    row_count, vectors_inserted
-                ));
+        let row_count = match vector_row_count(state, &collection_name).await {
+            Ok(row_count) => row_count,
+            Err(err) => {
+                // Index mutations are already committed (lexical + vector),
+                // so persist the manifest before surfacing the stats error;
+                // otherwise the next incremental update cannot delete chunks
+                // from files added in this run.
+                let return_err = if let Err(manifest_err) = write_manifest(
+                    state,
+                    path,
+                    ManifestWrite {
+                        collection_name: &collection_name,
+                        index_inputs: &index_inputs,
+                        files: &files,
+                        indexed_relative_paths: &indexed_relative_paths,
+                        cached_fingerprints: cached_fingerprints.take(),
+                        current_chunk_ids_by_path: &current_chunk_ids_by_path,
+                        previous_chunk_ids: &previous_chunk_ids,
+                    },
+                ) {
+                    warn!(
+                        error = %manifest_err,
+                        "Failed to persist the applied index manifest after a vector stats error"
+                    );
+                    anyhow::anyhow!(
+                        "{err:#}; additionally failed to persist the applied index manifest: {manifest_err:#}"
+                    )
+                } else {
+                    err
+                };
+                update_status_failed(state, path).await;
+                return Err(return_err);
             }
+        };
+        if full_reindex && row_count != vectors_inserted {
+            warnings.push(format!(
+                "Vector store stats report {} rows after {} accepted inserts; preserving the insert response count",
+                row_count, vectors_inserted
+            ));
         }
     }
     if embeddings_enabled && vectors_inserted < embeddings_generated {
@@ -952,22 +1017,22 @@ async fn update_status_completed_counts(
     let _ = state.manifest_store.write_status(path, &status);
 }
 
-async fn vector_row_count(state: &IndexerState, collection_name: &str) -> Option<usize> {
-    match state.vector_store.collection_stats(collection_name).await {
-        Ok(stats) => Some(checked_vector_row_count(stats.row_count)),
-        Err(err) => {
-            debug!(
-                collection = collection_name,
-                error = %err,
-                "Unable to read vector row count"
-            );
-            None
-        }
-    }
+async fn vector_row_count(state: &IndexerState, collection_name: &str) -> Result<usize> {
+    let stats = state
+        .vector_store
+        .collection_stats(collection_name)
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read vector row count for collection {collection_name}: {err}"
+            )
+        })?;
+    Ok(checked_vector_row_count(stats.row_count))
 }
 
 fn completed_vector_count(status: &IndexStatus) -> Option<usize> {
-    (status.status == IndexState::Completed && status.vectors_inserted > 0)
+    (matches!(status.status, IndexState::Completed | IndexState::Failed)
+        && status.vectors_inserted > 0)
         .then_some(status.vectors_inserted)
 }
 
@@ -1219,6 +1284,13 @@ mod tests {
         };
         assert_eq!(completed_vector_count(&completed), Some(33_345));
 
+        let failed = IndexStatus {
+            vectors_inserted: 33_345,
+            status: IndexState::Failed,
+            ..IndexStatus::default()
+        };
+        assert_eq!(completed_vector_count(&failed), Some(33_345));
+
         let indexing = IndexStatus {
             vectors_inserted: 33_345,
             status: IndexState::Indexing,
@@ -1232,6 +1304,54 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_force_index_recovers_from_malformed_persisted_status() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::create_dir_all(root.join(".sindexer")).unwrap();
+        fs::write(root.join(".sindexer/index-status.json"), "{not-json").unwrap();
+        fs::write(root.join("main.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+
+        let state = make_lexical_indexer_state(root);
+        let result = index_codebase(&state, root, true).await.unwrap();
+
+        assert!(result.lexical_only);
+        assert_eq!(result.files_processed, 1);
+        assert_eq!(state.get_status().await.status, IndexState::Completed);
+        let persisted = state.manifest_store.load_status(root).unwrap().unwrap();
+        assert_eq!(persisted.status, IndexState::Completed);
+    }
+
+    #[tokio::test]
+    async fn test_missing_collection_error_marks_failed_after_indexing_starts() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("main.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState::default()));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state.clone()).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        index_codebase(&state, root, false).await.unwrap();
+        milvus_state.lock().unwrap().has_error = true;
+        let err = index_codebase(&state, root, false).await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Failed to check vector collection"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        embedding.wait().await;
+        milvus.wait().await;
     }
 
     #[test]
@@ -1305,6 +1425,13 @@ mod tests {
                     "code": 0
                 }),
             ),
+            (
+                "/v2/vectordb/collections/get_stats",
+                serde_json::json!({
+                    "code": 0,
+                    "data": {"rowCount": 0}
+                }),
+            ),
         ]))
         .await
     }
@@ -1312,6 +1439,9 @@ mod tests {
     #[derive(Default)]
     struct MockMilvusState {
         has_collection: bool,
+        has_error: bool,
+        stats_error: bool,
+        deletes: Vec<serde_json::Value>,
     }
 
     async fn spawn_stateful_mock_milvus_server(
@@ -1330,20 +1460,37 @@ mod tests {
 
                 let request = read_http_request(&mut stream).await.unwrap();
                 let request_line = request.lines().next().unwrap_or_default();
+                let request_body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
 
                 let response_body = if request_line.contains("/v2/vectordb/collections/has") {
-                    let has = state.lock().unwrap().has_collection;
-                    json!({ "code": 0, "data": { "has": has } }).to_string()
+                    if state.lock().unwrap().has_error {
+                        json!({ "code": 500, "message": "has backend down" }).to_string()
+                    } else {
+                        let has = state.lock().unwrap().has_collection;
+                        json!({ "code": 0, "data": { "has": has } }).to_string()
+                    }
                 } else if request_line.contains("/v2/vectordb/collections/create") {
                     state.lock().unwrap().has_collection = true;
                     json!({ "code": 0 }).to_string()
                 } else if request_line.contains("/v2/vectordb/collections/drop") {
                     state.lock().unwrap().has_collection = false;
                     json!({ "code": 0 }).to_string()
+                } else if request_line.contains("/v2/vectordb/collections/get_stats") {
+                    if state.lock().unwrap().stats_error {
+                        json!({ "code": 500, "message": "stats backend down" }).to_string()
+                    } else {
+                        json!({ "code": 0, "data": { "rowCount": 0 } }).to_string()
+                    }
                 } else if request_line.contains("/v2/vectordb/entities/insert")
                     || request_line.contains("/v2/vectordb/entities/upsert")
                     || request_line.contains("/v2/vectordb/entities/delete")
                 {
+                    if request_line.contains("/v2/vectordb/entities/delete") {
+                        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(request_body)
+                        {
+                            state.lock().unwrap().deletes.push(payload);
+                        }
+                    }
                     json!({ "code": 0 }).to_string()
                 } else {
                     json!({ "code": 404, "message": "not found" }).to_string()
@@ -1427,6 +1574,8 @@ mod tests {
                         deletes.lock().unwrap().push(payload);
                     }
                     json!({ "code": 0, "data": { "deleteCount": 0 } }).to_string()
+                } else if request_line.contains("/v2/vectordb/collections/get_stats") {
+                    json!({ "code": 0, "data": { "rowCount": 0 } }).to_string()
                 } else {
                     json!({ "code": 404, "message": "not found" }).to_string()
                 };
@@ -1741,6 +1890,24 @@ mod tests {
             .any(|warning| warning.contains("manifest was missing")));
         assert_eq!(state.get_status().await.status, IndexState::Completed);
         assert!(state.manifest_store.load(root).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_update_status_fails_when_persisted_status_is_malformed() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        fs::create_dir_all(root.join(".sindexer")).unwrap();
+        fs::write(root.join(".sindexer/index-status.json"), "{not-json").unwrap();
+
+        let state = make_lexical_indexer_state(root);
+        let error = update_codebase_index(&state, root).await.unwrap_err();
+
+        assert!(error.to_string().contains("Failed to load index status"));
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+        assert_eq!(
+            fs::read_to_string(root.join(".sindexer/index-status.json")).unwrap(),
+            "{not-json"
+        );
     }
 
     #[tokio::test]
@@ -2385,5 +2552,177 @@ mod tests {
         assert_eq!(result.embeddings_generated, 0);
         assert_eq!(result.vectors_inserted, 0);
         assert!(result.chunks_created > 0);
+    }
+
+    #[tokio::test]
+    async fn test_vector_row_count_returns_live_count() {
+        let milvus = spawn_mock_json_server(HashMap::from([(
+            "/v2/vectordb/collections/get_stats",
+            serde_json::json!({"code": 0, "data": {"rowCount": 42}}),
+        )]))
+        .await;
+        let temp_dir = TempDir::new().unwrap();
+        let state =
+            make_test_indexer_state(temp_dir.path(), "http://127.0.0.1:1", &milvus.base_url, 3);
+
+        assert_eq!(vector_row_count(&state, "col").await.unwrap(), 42);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_vector_row_count_surfaces_backend_error() {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+        let temp_dir = TempDir::new().unwrap();
+        let state = make_test_indexer_state(temp_dir.path(), &dead_url, &dead_url, 3);
+
+        let err = vector_row_count(&state, "missing_collection")
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("failed to read vector row count for collection missing_collection"));
+    }
+
+    #[tokio::test]
+    async fn test_index_surfaces_vector_stats_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("main.py"), "def add(a, b):\n    return a + b\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState {
+            stats_error: true,
+            ..MockMilvusState::default()
+        }));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        let err = index_codebase(&state, root, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to read vector row count"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("stats backend down"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        embedding.wait().await;
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_stats_error_still_persists_manifest_for_later_recovery() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("a.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState::default()));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state.clone()).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        index_codebase(&state, root, false).await.unwrap();
+        assert!(state
+            .manifest_store
+            .load(root)
+            .unwrap()
+            .unwrap()
+            .files
+            .iter()
+            .all(|file| file.relative_path != "b.rs"));
+
+        fs::write(root.join("b.rs"), "pub fn beta() -> i32 {\n    2\n}\n").unwrap();
+        milvus_state.lock().unwrap().stats_error = true;
+        let err = update_codebase_index(&state, root).await.unwrap_err();
+        assert!(
+            err.to_string().contains("stats backend down"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        // The inserted b.rs chunks are already committed, so the manifest must
+        // record them even though stats failed after the write.
+        let failed_manifest = state.manifest_store.load(root).unwrap().unwrap();
+        let b_file = failed_manifest
+            .files
+            .iter()
+            .find(|file| file.relative_path == "b.rs")
+            .expect("stats-failed run must persist the applied manifest");
+        let b_chunk_ids = b_file.chunk_ids.clone().expect("b.rs chunk ids");
+        assert!(!b_chunk_ids.is_empty());
+
+        fs::remove_file(root.join("b.rs")).unwrap();
+        milvus_state.lock().unwrap().stats_error = false;
+        milvus_state.lock().unwrap().deletes.clear();
+
+        update_codebase_index(&state, root).await.unwrap();
+        let recovered_manifest = state.manifest_store.load(root).unwrap().unwrap();
+        assert!(recovered_manifest
+            .files
+            .iter()
+            .all(|file| file.relative_path != "b.rs"));
+        let expected_deleted = b_chunk_ids
+            .iter()
+            .map(|chunk_id| milvus_id_for_chunk_id(chunk_id))
+            .collect::<BTreeSet<_>>();
+        let recorded_deletes = milvus_state.lock().unwrap().deletes.clone();
+        let deleted_ids = recorded_deletes
+            .iter()
+            .flat_map(|request| {
+                request
+                    .get("ids")
+                    .and_then(|ids| ids.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(deleted_ids, expected_deleted);
+        assert_eq!(state.get_status().await.status, IndexState::Completed);
+
+        embedding.wait().await;
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_incremental_noop_update_does_not_substitute_stale_vector_count() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("main.py"), "def add(a, b):\n    return a + b\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState::default()));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state.clone()).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        index_codebase(&state, root, false).await.unwrap();
+        // Drop the persisted status so previous_status is the zero default
+        // while the manifest still matches the unchanged files.
+        fs::remove_file(root.join(".sindexer").join("index-status.json")).unwrap();
+        milvus_state.lock().unwrap().stats_error = true;
+
+        let err = update_codebase_index(&state, root).await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to read vector row count"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("stats backend down"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        embedding.wait().await;
+        milvus.wait().await;
     }
 }

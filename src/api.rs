@@ -40,6 +40,14 @@ pub struct SearchHit {
     pub score: f32,
 }
 
+/// Search hits plus backend health metadata from a degraded search.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub degraded: bool,
+    pub backend_errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionInfo {
     pub name: String,
@@ -176,13 +184,27 @@ impl Sindexer {
         limit: usize,
         extensions: &[String],
     ) -> Result<Vec<SearchHit>> {
+        let outcome = self
+            .search_with_options(path, query, limit, extensions, false)
+            .await?;
+        Ok(outcome.hits)
+    }
+
+    pub async fn search_with_options(
+        &self,
+        path: &Path,
+        query: &str,
+        limit: usize,
+        extensions: &[String],
+        allow_degraded: bool,
+    ) -> Result<SearchOutcome> {
         validate_directory(path)?;
         if limit == 0 {
             bail!("limit must be greater than 0");
         }
 
         let start = Instant::now();
-        debug!(limit, extensions = ?extensions, "Search request");
+        debug!(limit, extensions = ?extensions, allow_degraded, "Search request");
 
         let collection = collection_name_from_path(path);
 
@@ -245,15 +267,17 @@ impl Sindexer {
             limit,
             extension_filter: extensions.to_vec(),
         };
-        let fused = combine_backend_hits(vector_hits, lexical_hits, query, &options)?;
+        let combined =
+            combine_backend_hits(vector_hits, lexical_hits, query, &options, allow_degraded)?;
 
         info!(
-            results = fused.len(),
+            results = combined.hits.len(),
             elapsed_ms = start.elapsed().as_millis() as u64,
             "Search completed"
         );
 
-        Ok(fused
+        let hits = combined
+            .hits
             .into_iter()
             .map(|hit| SearchHit {
                 file_path: hit.chunk.file_path,
@@ -264,7 +288,12 @@ impl Sindexer {
                 language: hit.chunk.language,
                 score: hit.score,
             })
-            .collect())
+            .collect::<Vec<_>>();
+        Ok(SearchOutcome {
+            hits,
+            degraded: combined.degraded,
+            backend_errors: combined.backend_errors,
+        })
     }
 
     pub fn status(&self, path: &Path) -> IndexStatus {
@@ -325,8 +354,8 @@ impl Sindexer {
                 .vector_store
                 .collection_stats(name)
                 .await
-                .map(|s| s.row_count)
-                .unwrap_or(0);
+                .with_context(|| format!("failed to read stats for collection {name}"))?
+                .row_count;
             out.push(CollectionInfo {
                 name: name.clone(),
                 row_count,
@@ -412,3 +441,96 @@ fn create_indexer_state(state: &SharedState, root_path: &Path) -> Arc<IndexerSta
 }
 
 use crate::mcp::indexer as agent;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn search_with_options_surfaces_degraded_backend_metadata() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let _cache_guard =
+            crate::lexical::test_support::set_test_cache_dir_async(cache_dir.path()).await;
+        let repo_dir = tempfile::tempdir().unwrap();
+        let lexical_index = LexicalIndex::create(repo_dir.path()).unwrap();
+        lexical_index
+            .insert_chunks(&[
+                crate::types::CodeChunk {
+                    id: "chunk-api-test-rs".to_string(),
+                    content: "fn calculate_score(value: i32) -> i32 { value + 1 }".to_string(),
+                    file_path: repo_dir.path().join("src/lib.rs"),
+                    relative_path: "src/lib.rs".to_string(),
+                    start_line: 1,
+                    end_line: 1,
+                    language: "rust".to_string(),
+                },
+                crate::types::CodeChunk {
+                    id: "chunk-api-test-py".to_string(),
+                    content: "def calculate_score(value): return value + 1".to_string(),
+                    file_path: repo_dir.path().join("calculate.py"),
+                    relative_path: "calculate.py".to_string(),
+                    start_line: 1,
+                    end_line: 1,
+                    language: "python".to_string(),
+                },
+            ])
+            .unwrap();
+
+        let sindexer = Sindexer::with_components(
+            Config::default(),
+            Embedder::Disabled,
+            VectorStore::Local(LocalStore::new()),
+        );
+        let err = sindexer
+            .search(repo_dir.path(), "calculate_score", 5, &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("vector backend disabled"));
+
+        let unfiltered = sindexer
+            .search_with_options(repo_dir.path(), "calculate_score", 5, &[], true)
+            .await
+            .unwrap();
+        assert_eq!(unfiltered.hits.len(), 2);
+
+        let rust_only = sindexer
+            .search_with_options(
+                repo_dir.path(),
+                "calculate_score",
+                5,
+                &["rs".to_string()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(rust_only.degraded);
+        assert_eq!(rust_only.backend_errors, vec!["vector backend disabled"]);
+        assert_eq!(
+            rust_only
+                .hits
+                .iter()
+                .map(|hit| hit.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/lib.rs"]
+        );
+
+        let python_only = sindexer
+            .search_with_options(
+                repo_dir.path(),
+                "calculate_score",
+                5,
+                &["py".to_string()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            python_only
+                .hits
+                .iter()
+                .map(|hit| hit.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["calculate.py"]
+        );
+    }
+}

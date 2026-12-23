@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod embedding;
 pub mod exclusions;
+pub mod fleet;
 pub mod lexical;
 pub mod mcp;
 pub mod overview;
@@ -12,4 +13,4 @@ pub mod usage;
 pub mod vectordb;
 pub mod walker;
 
-pub use api::Sindexer;
+pub use api::{SearchOutcome, Sindexer};

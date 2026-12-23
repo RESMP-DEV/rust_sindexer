@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -200,8 +202,21 @@ impl ManifestStore {
 
         let json =
             serde_json::to_string_pretty(status).context("failed to serialize index status")?;
-        fs::write(&status_path, json)
-            .with_context(|| format!("failed to write status {}", status_path.display()))?;
+        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let temp_path = status_path.with_extension(format!(
+            "json.tmp.{}.{}",
+            process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&temp_path, json)
+            .with_context(|| format!("failed to write status {}", temp_path.display()))?;
+        fs::rename(&temp_path, &status_path).with_context(|| {
+            format!(
+                "failed to replace status {} with {}",
+                temp_path.display(),
+                status_path.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -536,5 +551,52 @@ mod tests {
 
         store.clear_status(root).unwrap();
         assert!(store.load_status(root).unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_status_writes_are_atomic() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let reader_root = root.clone();
+        let reader = std::thread::spawn(move || {
+            let store = ManifestStore;
+            for _ in 0..200 {
+                if let Ok(Some(status)) = store.load_status(&reader_root) {
+                    assert!(status.vectors_inserted < 200);
+                }
+            }
+        });
+        let writers = (0..8)
+            .map(|worker| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let store = ManifestStore;
+                    for iteration in 0..25 {
+                        store
+                            .write_status(
+                                &root,
+                                &IndexStatus {
+                                    vectors_inserted: worker * 25 + iteration,
+                                    ..IndexStatus::default()
+                                },
+                            )
+                            .unwrap();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        reader.join().unwrap();
+
+        assert!(ManifestStore.load_status(&root).unwrap().is_some());
+        assert!(temp
+            .path()
+            .join(".sindexer")
+            .read_dir()
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp.")));
     }
 }
