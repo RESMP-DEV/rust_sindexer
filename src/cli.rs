@@ -63,7 +63,20 @@ CLI VERBS:
     update <path>                       Incrementally update changed files.
     search <path> <query> [--limit N]   Hybrid semantic+lexical search;
                                         [--ext rs,py] filters extensions;
-                                        `--` ends flag parsing.
+                                        [--allow-degraded] returns surviving
+                                        hits with degraded=true instead of
+                                        failing when a backend is missing or
+                                        failed; `--` ends flag parsing.
+    search --fleet <query> [--targets-file PATH]
+                                        Search every active target in
+                                        index-targets.json (or PATH) in one
+                                        call: one query embedding, concurrent
+                                        Milvus + BM25 lookups, root-scoped RRF.
+                                        [--include-root PATH] (repeatable)
+                                        adds explicit roots (hard exclusions
+                                        still fail closed; soft exclusions warn);
+                                        [--limit N] [--ext rs,py]
+                                        [--allow-degraded] as above.
     overview <path> [--depth N] [--tokens N] [--human]
                                         Repo structure at a glance: dir
                                         skeleton with per-dir file counts
@@ -315,10 +328,11 @@ async fn cmd_search(
     query: &str,
     limit: usize,
     extensions: Vec<String>,
+    allow_degraded: bool,
 ) -> Result<i32> {
     crate::exclusions::check_access(path, "search")?;
     let start = Instant::now();
-    let outcome = perform_search(path, query, limit, extensions).await;
+    let outcome = perform_search(path, query, limit, extensions, allow_degraded).await;
     let duration_ms = start.elapsed().as_millis() as u64;
     match outcome {
         Ok((payload, metrics)) => {
@@ -360,6 +374,7 @@ async fn perform_search(
     query: &str,
     limit: usize,
     extensions: Vec<String>,
+    allow_degraded: bool,
 ) -> Result<(String, HitMetrics)> {
     let state = shared_state();
     let collection = collection_name_from_path(path);
@@ -409,9 +424,11 @@ async fn perform_search(
         limit,
         extension_filter: extensions,
     };
-    let fused = combine_backend_hits(vector_hits, lexical_hits, query, &options)?;
-    let metrics = usage::measure_hits(path, &fused);
-    let results: Vec<serde_json::Value> = fused
+    let combined =
+        combine_backend_hits(vector_hits, lexical_hits, query, &options, allow_degraded)?;
+    let metrics = usage::measure_hits(path, &combined.hits);
+    let results: Vec<serde_json::Value> = combined
+        .hits
         .into_iter()
         .map(|hit| {
             json!({
@@ -426,15 +443,84 @@ async fn perform_search(
         })
         .collect();
     Ok((
-        json!({ "count": results.len(), "results": results }).to_string(),
+        json!({
+            "count": results.len(),
+            "degraded": combined.degraded,
+            "backend_errors": combined.backend_errors,
+            "results": results,
+        })
+        .to_string(),
         metrics,
     ))
 }
 
-/// IDX-009/IDX-010 fallback policy for the two search backends. `Disabled`
+/// `search --fleet`: resolve targets, run one-call fleet hybrid search, print
+/// compact JSON, and append a best-effort usage event.
+async fn cmd_fleet_search(
+    query: &str,
+    limit: usize,
+    extensions: Vec<String>,
+    targets_file: Option<PathBuf>,
+    include_roots: &[PathBuf],
+    allow_degraded: bool,
+) -> Result<i32> {
+    let state = shared_state();
+    let start = Instant::now();
+    let outcome = crate::fleet::search(
+        &state,
+        query,
+        limit,
+        &extensions,
+        targets_file.as_deref(),
+        include_roots,
+        allow_degraded,
+    )
+    .await;
+    let duration_ms = start.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(fleet_results) => {
+            let payload = serde_json::to_string(&fleet_results)?;
+            println!("{payload}");
+            usage::log_search(SearchLog {
+                mode: "cli",
+                repo: Path::new("<fleet>"),
+                query,
+                limit,
+                duration_ms,
+                metrics: HitMetrics {
+                    results: fleet_results.results.len(),
+                    excerpt_chars: fleet_results
+                        .results
+                        .iter()
+                        .map(|hit| hit.content.chars().count())
+                        .sum(),
+                    ..HitMetrics::default()
+                },
+                output_bytes: payload.len(),
+                error: None,
+            });
+            Ok(0)
+        }
+        Err(err) => {
+            let message = err.to_string();
+            usage::log_search(SearchLog {
+                mode: "cli",
+                repo: Path::new("<fleet>"),
+                query,
+                limit,
+                duration_ms,
+                metrics: HitMetrics::default(),
+                output_bytes: 0,
+                error: Some(&message),
+            });
+            Err(err)
+        }
+    }
+}
+
+/// Backend state used by the shared fail-closed search combiner. `Disabled`
 /// means the backend was not configured or its index is absent; `Failed`
-/// means it was expected to answer but errored. Only a state with no usable
-/// backend aborts the search.
+/// means it was expected to answer but errored.
 pub(crate) enum BackendState {
     Disabled,
     Failed(anyhow::Error),
@@ -450,34 +536,54 @@ impl BackendState {
     }
 }
 
-/// IDX-009/IDX-010 fallback policy for the two search backends: whichever
-/// backend fails degrades to the other with a stderr warning; only a failure
-/// on both sides aborts the search with one structured error. An `Ok(vec![])`
-/// from an absent-but-readable lexical index is a usable backend, not a
-/// failure.
+#[derive(Debug)]
+pub(crate) struct CombinedBackendHits {
+    pub hits: Vec<HybridHit>,
+    pub degraded: bool,
+    pub backend_errors: Vec<String>,
+}
+
+/// Fail-closed search combination for the two backends. By default any
+/// `Failed` or `Disabled` backend aborts with a structured error; with
+/// `allow_degraded`, a surviving `Available` backend answers and every
+/// failed/disabled backend is reported. If neither backend is available the
+/// search always fails.
 pub(crate) fn combine_backend_hits(
     vector_hits: BackendState,
     lexical_hits: BackendState,
     query: &str,
     options: &HybridFusionOptions,
-) -> Result<Vec<HybridHit>> {
+    allow_degraded: bool,
+) -> Result<CombinedBackendHits> {
     match (vector_hits, lexical_hits) {
         (BackendState::Available(vector), BackendState::Available(lexical)) => {
-            Ok(fuse_hybrid_hits(query, vector, lexical, options))
+            Ok(CombinedBackendHits {
+                hits: fuse_hybrid_hits(query, vector, lexical, options),
+                degraded: false,
+                backend_errors: Vec::new(),
+            })
         }
-        (BackendState::Available(vector), BackendState::Failed(err)) => {
-            eprintln!("warning: lexical index unavailable; using vector results only: {err}");
-            Ok(fuse_hybrid_hits(query, vector, Vec::new(), options))
+        (BackendState::Available(vector), other) => {
+            let errors = vec![backend_unavailable("lexical", other)];
+            if !allow_degraded {
+                return Err(anyhow!("search failed: {}", errors.join("; ")));
+            }
+            Ok(CombinedBackendHits {
+                hits: fuse_hybrid_hits(query, vector, Vec::new(), options),
+                degraded: true,
+                backend_errors: errors,
+            })
         }
-        (BackendState::Failed(err), BackendState::Available(lexical)) => {
-            eprintln!("warning: vector search unavailable; using lexical results only: {err}");
-            Ok(fuse_hybrid_hits(query, Vec::new(), lexical, options))
-        }
-        (BackendState::Available(vector), BackendState::Disabled) => {
-            Ok(fuse_hybrid_hits(query, vector, Vec::new(), options))
-        }
-        (BackendState::Disabled, BackendState::Available(lexical)) => {
-            Ok(fuse_hybrid_hits(query, Vec::new(), lexical, options))
+        (other, BackendState::Available(lexical)) => {
+            let errors = vec![backend_unavailable("vector", other)];
+            if !allow_degraded {
+                return Err(anyhow!("search failed: {}", errors.join("; ")));
+            }
+            Ok(CombinedBackendHits {
+                hits: fuse_hybrid_hits(query, Vec::new(), lexical, options),
+                degraded: true,
+                backend_errors: errors,
+            })
         }
         (BackendState::Failed(vector_err), BackendState::Failed(lexical_err)) => Err(anyhow!(
             "search failed: both vector and lexical backends are unavailable; \
@@ -492,6 +598,14 @@ pub(crate) fn combine_backend_hits(
         (BackendState::Disabled, BackendState::Disabled) => Err(anyhow!(
             "search failed: embeddings are disabled and no lexical index exists"
         )),
+    }
+}
+
+fn backend_unavailable(backend: &str, state: BackendState) -> String {
+    match state {
+        BackendState::Failed(err) => format!("{backend} backend failed: {err}"),
+        BackendState::Disabled => format!("{backend} backend disabled"),
+        BackendState::Available(_) => format!("{backend} backend unavailable"),
     }
 }
 
@@ -520,12 +634,18 @@ async fn cmd_overview(path: &Path, depth: usize, token_budget: usize, human: boo
 /// `"collection_exists": false` and overrides a `completed` status to
 /// `"missing_collection"` (with `"collection": collection`). When the probe
 /// errors (`None`), preserves the local status without `"collection_exists"`.
+/// Every probe failure is recorded in the `"probe_errors"` array so backend
+/// errors are never hidden.
 fn status_response_json(
     status: &IndexStatus,
     collection: &str,
     collection_exists: Option<bool>,
+    probe_errors: &[String],
 ) -> Result<serde_json::Value> {
     let mut payload = serde_json::to_value(status)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("probe_errors".to_string(), json!(probe_errors));
+    }
     if let Some(exists) = collection_exists {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("collection_exists".to_string(), json!(exists));
@@ -541,28 +661,40 @@ fn status_response_json(
 async fn resolve_status_json(state: &SharedState, path: &Path) -> Result<serde_json::Value> {
     let mut status = state.get_status(path);
     let collection = collection_name_from_path(path);
+    let mut probe_errors: Vec<String> = Vec::new();
     if indexer::should_request_live_rows(&status) {
         let requested_from_idle = status.status == IndexState::Idle;
-        if let Ok(stats) = state.vector_store.collection_stats(&collection).await {
-            let live_rows = indexer::checked_live_row_count(stats.row_count);
-            status = state.get_status(path);
-            if live_rows > 0
-                && indexer::can_apply_live_rows(&status, requested_from_idle)
-                && (status.vectors_inserted < live_rows
-                    || status.embeddings_generated < live_rows
-                    || status.total_chunks < live_rows
-                    || status.status == IndexState::Idle)
-            {
-                status.vectors_inserted = status.vectors_inserted.max(live_rows);
-                status.embeddings_generated = status.embeddings_generated.max(live_rows);
-                status.total_chunks = status.total_chunks.max(live_rows);
-                status.status = IndexState::Completed;
-                state.set_status(path.to_path_buf(), status.clone());
+        match state.vector_store.collection_stats(&collection).await {
+            Ok(stats) => {
+                let live_rows = indexer::checked_live_row_count(stats.row_count);
+                status = state.get_status(path);
+                if live_rows > 0
+                    && indexer::can_apply_live_rows(&status, requested_from_idle)
+                    && (status.vectors_inserted < live_rows
+                        || status.embeddings_generated < live_rows
+                        || status.total_chunks < live_rows
+                        || status.status == IndexState::Idle)
+                {
+                    status.vectors_inserted = status.vectors_inserted.max(live_rows);
+                    status.embeddings_generated = status.embeddings_generated.max(live_rows);
+                    status.total_chunks = status.total_chunks.max(live_rows);
+                    status.status = IndexState::Completed;
+                    state.set_status(path.to_path_buf(), status.clone());
+                }
+            }
+            Err(err) => {
+                probe_errors.push(format!("collection_stats failed for {collection}: {err}"));
             }
         }
     }
-    let collection_exists = state.vector_store.has_collection(&collection).await.ok();
-    status_response_json(&status, &collection, collection_exists)
+    let collection_exists = match state.vector_store.has_collection(&collection).await {
+        Ok(exists) => Some(exists),
+        Err(err) => {
+            probe_errors.push(format!("has_collection failed for {collection}: {err}"));
+            None
+        }
+    };
+    status_response_json(&status, &collection, collection_exists, &probe_errors)
 }
 
 /// `status` verb: index status with live-rows reconciliation and collection existence check, as JSON.
@@ -623,8 +755,8 @@ async fn cmd_collections() -> Result<i32> {
             .vector_store
             .collection_stats(name)
             .await
-            .map(|stats| stats.row_count)
-            .unwrap_or(0);
+            .map_err(|err| anyhow!("failed to read stats for collection {name}: {err}"))?
+            .row_count;
         collections.push(json!({ "name": name, "row_count": row_count }));
     }
     println!(
@@ -763,8 +895,11 @@ pub async fn run(args: &[String]) -> Result<i32> {
             }
         }
         "search" => {
-            let mut path: Option<String> = None;
-            let mut query: Option<String> = None;
+            let mut fleet = false;
+            let mut allow_degraded = false;
+            let mut targets_file: Option<String> = None;
+            let mut include_roots: Vec<String> = Vec::new();
+            let mut positionals: Vec<String> = Vec::new();
             let mut limit = 10usize;
             let mut extensions: Vec<String> = Vec::new();
             let mut end_of_flags = false;
@@ -773,6 +908,24 @@ pub async fn run(args: &[String]) -> Result<i32> {
                 let arg = rest[index].as_str();
                 if !end_of_flags && arg == "--" {
                     end_of_flags = true;
+                } else if !end_of_flags && arg == "--fleet" {
+                    fleet = true;
+                } else if !end_of_flags && arg == "--allow-degraded" {
+                    allow_degraded = true;
+                } else if !end_of_flags && arg == "--targets-file" {
+                    index += 1;
+                    let Some(value) = rest.get(index) else {
+                        return usage_error("--targets-file needs a value");
+                    };
+                    if targets_file.replace((*value).clone()).is_some() {
+                        return usage_error("--targets-file may be passed only once");
+                    }
+                } else if !end_of_flags && arg == "--include-root" {
+                    index += 1;
+                    let Some(value) = rest.get(index) else {
+                        return usage_error("--include-root needs a value");
+                    };
+                    include_roots.push((*value).clone());
                 } else if !end_of_flags && (arg == "--limit" || arg == "-l") {
                     index += 1;
                     let Some(value) = rest.get(index) else {
@@ -802,28 +955,48 @@ pub async fn run(args: &[String]) -> Result<i32> {
                     );
                 } else if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
                     return usage_error(&format!("unknown flag '{arg}'"));
-                } else if path.is_none() {
-                    path = Some(arg.to_string());
-                } else if query.is_none() {
-                    query = Some(arg.to_string());
                 } else {
-                    return usage_error("search takes <path> <query>");
+                    positionals.push(arg.to_string());
                 }
                 index += 1;
             }
-            let (Some(path), Some(query)) = (path, query) else {
+
+            if fleet {
+                let [query] = positionals.as_slice() else {
+                    return usage_error("fleet search takes <query>");
+                };
+                let targets_file = targets_file.map(PathBuf::from);
+                let include_roots: Vec<PathBuf> = include_roots.iter().map(PathBuf::from).collect();
+                return cmd_fleet_search(
+                    query,
+                    limit,
+                    extensions,
+                    targets_file,
+                    &include_roots,
+                    allow_degraded,
+                )
+                .await;
+            }
+
+            if targets_file.is_some() {
+                return usage_error("--targets-file requires --fleet");
+            }
+            if !include_roots.is_empty() {
+                return usage_error("--include-root requires --fleet");
+            }
+            let [path, query] = positionals.as_slice() else {
                 return usage_error("search takes <path> <query>");
             };
             // Parity with the MCP tool: validation failures are logged as
             // error searches too (they measure fallback-to-grep incidents).
-            let resolved = match directory_path(&path) {
+            let resolved = match directory_path(path) {
                 Ok(resolved) => resolved,
                 Err(err) => {
                     let message = err.to_string();
                     usage::log_search(SearchLog {
                         mode: "cli",
-                        repo: Path::new(&path),
-                        query: &query,
+                        repo: Path::new(path),
+                        query,
                         limit,
                         duration_ms: 0,
                         metrics: HitMetrics::default(),
@@ -833,7 +1006,7 @@ pub async fn run(args: &[String]) -> Result<i32> {
                     return Err(err);
                 }
             };
-            cmd_search(&resolved, &query, limit, extensions).await
+            cmd_search(&resolved, query, limit, extensions, allow_degraded).await
         }
         "overview" => {
             let mut path: Option<String> = None;
@@ -972,66 +1145,134 @@ mod tests {
         )
     }
 
-    /// IDX-009: a failed lexical reader degrades to vector hits.
+    /// Negative control: a failed lexical reader fails closed by default.
     #[test]
-    fn lexical_failure_falls_back_to_vector_hits() {
-        let fused = combine_backend_hits(
+    fn lexical_failure_fails_closed_by_default() {
+        let err = combine_backend_hits(
             BackendState::Available(vec![hit("vector")]),
             BackendState::Failed(anyhow::anyhow!("index reader locked")),
             "q",
             &options(),
+            false,
         )
-        .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.content, "vector");
+        .unwrap_err();
+        assert!(err.to_string().contains("lexical backend failed"));
+        assert!(err.to_string().contains("index reader locked"));
     }
 
-    /// IDX-010: an unavailable vector backend (e.g. missing Milvus
-    /// collection) degrades to lexical hits.
+    /// Explicit opt-in returns vector hits with degraded=true.
     #[test]
-    fn vector_failure_falls_back_to_lexical_hits() {
-        let fused = combine_backend_hits(
+    fn lexical_failure_degrades_only_when_opted_in() {
+        let combined = combine_backend_hits(
+            BackendState::Available(vec![hit("vector")]),
+            BackendState::Failed(anyhow::anyhow!("index reader locked")),
+            "q",
+            &options(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.content, "vector");
+        assert!(combined.degraded);
+        assert_eq!(combined.backend_errors.len(), 1);
+        assert!(combined.backend_errors[0].contains("index reader locked"));
+    }
+
+    /// Negative control: a failed vector backend fails closed by default.
+    #[test]
+    fn vector_failure_fails_closed_by_default() {
+        let err = combine_backend_hits(
             BackendState::Failed(anyhow::anyhow!("collection not found")),
             BackendState::Available(vec![hit("lexical")]),
             "q",
             &options(),
+            false,
         )
-        .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.content, "lexical");
+        .unwrap_err();
+        assert!(err.to_string().contains("vector backend failed"));
+        assert!(err.to_string().contains("collection not found"));
     }
 
-    /// An absent lexical index is a disabled backend, not a failure; vector
-    /// hits still answer cleanly and without a warning-worthy failure.
+    /// Explicit opt-in returns lexical hits with degraded=true.
     #[test]
-    fn disabled_lexical_backend_degrades_to_vector_hits() {
-        let fused = combine_backend_hits(
+    fn vector_failure_degrades_only_when_opted_in() {
+        let combined = combine_backend_hits(
+            BackendState::Failed(anyhow::anyhow!("collection not found")),
+            BackendState::Available(vec![hit("lexical")]),
+            "q",
+            &options(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.content, "lexical");
+        assert!(combined.degraded);
+        assert!(combined.backend_errors[0].contains("collection not found"));
+    }
+
+    /// Negative control: an absent lexical index is a disabled backend and
+    /// fails closed unless explicitly degraded.
+    #[test]
+    fn disabled_lexical_backend_fails_closed_by_default() {
+        let err = combine_backend_hits(
             BackendState::Available(vec![hit("vector")]),
             BackendState::Disabled,
             "q",
             &options(),
+            false,
         )
-        .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.content, "vector");
+        .unwrap_err();
+        assert!(err.to_string().contains("lexical backend disabled"));
     }
 
-    /// Disabled embeddings degrade cleanly to lexical hits.
     #[test]
-    fn disabled_vector_backend_degrades_to_lexical_hits() {
-        let fused = combine_backend_hits(
+    fn disabled_lexical_backend_degrades_when_opted_in() {
+        let combined = combine_backend_hits(
+            BackendState::Available(vec![hit("vector")]),
+            BackendState::Disabled,
+            "q",
+            &options(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.content, "vector");
+        assert!(combined.degraded);
+        assert_eq!(combined.backend_errors, vec!["lexical backend disabled"]);
+    }
+
+    /// Negative control: disabled embeddings fail closed by default.
+    #[test]
+    fn disabled_vector_backend_fails_closed_by_default() {
+        let err = combine_backend_hits(
             BackendState::Disabled,
             BackendState::Available(vec![hit("lexical")]),
             "q",
             &options(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("vector backend disabled"));
+    }
+
+    #[test]
+    fn disabled_vector_backend_degrades_when_opted_in() {
+        let combined = combine_backend_hits(
+            BackendState::Disabled,
+            BackendState::Available(vec![hit("lexical")]),
+            "q",
+            &options(),
+            true,
         )
         .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.content, "lexical");
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.content, "lexical");
+        assert!(combined.degraded);
+        assert_eq!(combined.backend_errors, vec!["vector backend disabled"]);
     }
 
     /// No usable backend: a disabled vector backend plus a failed lexical
-    /// backend is a structured error.
+    /// backend is a structured error even with degraded opt-in.
     #[test]
     fn disabled_vector_and_failed_lexical_is_an_error() {
         let err = combine_backend_hits(
@@ -1039,6 +1280,7 @@ mod tests {
             BackendState::Failed(anyhow::anyhow!("lexical reader locked")),
             "q",
             &options(),
+            true,
         )
         .unwrap_err();
         assert!(err.to_string().contains("embeddings are disabled"));
@@ -1054,6 +1296,7 @@ mod tests {
             BackendState::Disabled,
             "q",
             &options(),
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("no lexical index exists"));
@@ -1068,6 +1311,7 @@ mod tests {
             BackendState::Failed(anyhow::anyhow!("lexical down")),
             "q",
             &options(),
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("vector and lexical"));
@@ -1075,77 +1319,85 @@ mod tests {
         assert!(err.to_string().contains("lexical down"));
     }
 
-    /// Both backends usable still fuses the two hit lists.
+    /// Both backends usable still fuses the two hit lists without degradation.
     #[test]
     fn both_backends_available_fuse() {
-        let fused = combine_backend_hits(
+        let combined = combine_backend_hits(
             BackendState::Available(vec![hit("v")]),
             BackendState::Available(vec![hit("l")]),
             "q",
             &options(),
+            false,
         )
         .unwrap();
-        assert_eq!(fused.len(), 2);
+        assert_eq!(combined.hits.len(), 2);
+        assert!(!combined.degraded);
+        assert!(combined.backend_errors.is_empty());
     }
 
-    /// A failed lexical backend still applies the extension filter and limit.
+    /// A failed lexical backend still applies the extension filter and limit
+    /// when degraded output is explicitly allowed.
     #[test]
     fn lexical_failure_filters_and_limits_vector_hits() {
         let (rust, python) = rust_and_python_hits();
-        let fused = combine_backend_hits(
+        let combined = combine_backend_hits(
             BackendState::Available(vec![python, rust]),
             BackendState::Failed(anyhow::anyhow!("index reader locked")),
             "q",
             &filtered_options(),
+            true,
         )
         .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.relative_path, "src/lib.rs");
     }
 
     /// A disabled lexical backend still applies the extension filter and limit.
     #[test]
     fn disabled_lexical_filters_and_limits_vector_hits() {
         let (rust, python) = rust_and_python_hits();
-        let fused = combine_backend_hits(
+        let combined = combine_backend_hits(
             BackendState::Available(vec![python, rust]),
             BackendState::Disabled,
             "q",
             &filtered_options(),
+            true,
         )
         .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.relative_path, "src/lib.rs");
     }
 
     /// A failed vector backend still applies the extension filter and limit.
     #[test]
     fn vector_failure_filters_and_limits_lexical_hits() {
         let (rust, python) = rust_and_python_hits();
-        let fused = combine_backend_hits(
+        let combined = combine_backend_hits(
             BackendState::Failed(anyhow::anyhow!("collection not found")),
             BackendState::Available(vec![python, rust]),
             "q",
             &filtered_options(),
+            true,
         )
         .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.relative_path, "src/lib.rs");
     }
 
     /// A disabled vector backend still applies the extension filter and limit.
     #[test]
     fn disabled_vector_filters_and_limits_lexical_hits() {
         let (rust, python) = rust_and_python_hits();
-        let fused = combine_backend_hits(
+        let combined = combine_backend_hits(
             BackendState::Disabled,
             BackendState::Available(vec![python, rust]),
             "q",
             &filtered_options(),
+            true,
         )
         .unwrap();
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].chunk.relative_path, "src/lib.rs");
+        assert_eq!(combined.hits.len(), 1);
+        assert_eq!(combined.hits[0].chunk.relative_path, "src/lib.rs");
     }
 
     /// Unknown flags are usage errors (exit 2).
@@ -1278,18 +1530,20 @@ mod tests {
     #[test]
     fn status_response_json_marks_present_collection() {
         let status = completed_status();
-        let payload = super::status_response_json(&status, "code_chunks_test", Some(true)).unwrap();
+        let payload =
+            super::status_response_json(&status, "code_chunks_test", Some(true), &[]).unwrap();
         assert_eq!(payload["status"], "completed");
         assert_eq!(payload["collection_exists"], true);
         assert!(payload.get("collection").is_none());
         assert_eq!(payload["vectors_inserted"], 48);
+        assert_eq!(payload["probe_errors"], serde_json::json!([]));
     }
 
     #[test]
     fn status_response_json_overrides_completed_when_collection_missing() {
         let status = completed_status();
         let payload =
-            super::status_response_json(&status, "code_chunks_test", Some(false)).unwrap();
+            super::status_response_json(&status, "code_chunks_test", Some(false), &[]).unwrap();
         assert_eq!(payload["status"], "missing_collection");
         assert_eq!(payload["collection_exists"], false);
         assert_eq!(payload["collection"], "code_chunks_test");
@@ -1303,7 +1557,7 @@ mod tests {
             ..crate::types::IndexStatus::default()
         };
         let payload =
-            super::status_response_json(&status, "code_chunks_test", Some(false)).unwrap();
+            super::status_response_json(&status, "code_chunks_test", Some(false), &[]).unwrap();
         assert_eq!(payload["status"], "idle");
         assert_eq!(payload["collection_exists"], false);
         assert!(payload.get("collection").is_none());
@@ -1312,10 +1566,20 @@ mod tests {
     #[test]
     fn status_response_json_preserves_status_when_probe_errors() {
         let status = completed_status();
-        let payload = super::status_response_json(&status, "code_chunks_test", None).unwrap();
+        let payload = super::status_response_json(
+            &status,
+            "code_chunks_test",
+            None,
+            &["has_collection failed for code_chunks_test: backend down".to_string()],
+        )
+        .unwrap();
         assert_eq!(payload["status"], "completed");
         assert!(payload.get("collection_exists").is_none());
         assert!(payload.get("collection").is_none());
+        assert_eq!(
+            payload["probe_errors"],
+            serde_json::json!(["has_collection failed for code_chunks_test: backend down"])
+        );
     }
 
     async fn spawn_one_shot_milvus_has_server(
@@ -1372,6 +1636,7 @@ mod tests {
 
         assert_eq!(payload["status"], "missing_collection");
         assert_eq!(payload["collection_exists"], false);
+        assert_eq!(payload["probe_errors"], serde_json::json!([]));
         assert_eq!(
             payload["collection"],
             crate::vectordb::collection_name_from_path(repo_dir.path())
@@ -1413,6 +1678,7 @@ mod tests {
         assert_eq!(present_payload["status"], "completed");
         assert_eq!(present_payload["collection_exists"], true);
         assert!(present_payload.get("collection").is_none());
+        assert_eq!(present_payload["probe_errors"], serde_json::json!([]));
 
         // Bind then drop a listener so the port refuses connections (probe error -> None).
         let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1434,5 +1700,68 @@ mod tests {
         assert_eq!(offline_payload["status"], "completed");
         assert!(offline_payload.get("collection_exists").is_none());
         assert!(offline_payload.get("collection").is_none());
+        let probe_errors = offline_payload["probe_errors"].as_array().unwrap();
+        assert_eq!(probe_errors.len(), 1);
+        assert!(probe_errors[0]
+            .as_str()
+            .unwrap()
+            .contains("has_collection failed"));
+    }
+
+    #[tokio::test]
+    async fn resolve_status_json_records_live_rows_probe_error() {
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+        let repo_dir = tempfile::tempdir().unwrap();
+        let state = crate::mcp::state::create_shared_state_with_components(
+            crate::config::Config {
+                milvus_url: dead_url.clone(),
+                ..crate::config::Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &dead_url, None,
+            )),
+        );
+
+        let payload = super::resolve_status_json(&state, repo_dir.path())
+            .await
+            .unwrap();
+        let probe_errors = payload["probe_errors"].as_array().unwrap();
+        assert_eq!(probe_errors.len(), 2);
+        assert!(probe_errors
+            .iter()
+            .any(|error| error.as_str().unwrap().contains("collection_stats failed")));
+        assert!(probe_errors
+            .iter()
+            .any(|error| error.as_str().unwrap().contains("has_collection failed")));
+    }
+
+    #[tokio::test]
+    async fn fleet_search_flags_validate_positionals() {
+        assert_eq!(run(&args(&["search", "--fleet"])).await.unwrap(), 2);
+        assert_eq!(
+            run(&args(&["search", "--fleet", "a", "b"])).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            run(&args(&["search", "--targets-file", "t.json", "a", "b"]))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(&args(&["search", "--include-root", "/tmp", "a", "b"]))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            run(&args(&["search", "--fleet", "--targets-file"]))
+                .await
+                .unwrap(),
+            2
+        );
     }
 }

@@ -175,6 +175,7 @@ impl Sindexer {
         query: &str,
         limit: usize,
         extensions: &[String],
+        allow_degraded: bool,
     ) -> Result<Vec<SearchHit>> {
         validate_directory(path)?;
         if limit == 0 {
@@ -245,15 +246,17 @@ impl Sindexer {
             limit,
             extension_filter: extensions.to_vec(),
         };
-        let fused = combine_backend_hits(vector_hits, lexical_hits, query, &options)?;
+        let combined =
+            combine_backend_hits(vector_hits, lexical_hits, query, &options, allow_degraded)?;
 
         info!(
-            results = fused.len(),
+            results = combined.hits.len(),
             elapsed_ms = start.elapsed().as_millis() as u64,
             "Search completed"
         );
 
-        Ok(fused
+        Ok(combined
+            .hits
             .into_iter()
             .map(|hit| SearchHit {
                 file_path: hit.chunk.file_path,
@@ -325,8 +328,8 @@ impl Sindexer {
                 .vector_store
                 .collection_stats(name)
                 .await
-                .map(|s| s.row_count)
-                .unwrap_or(0);
+                .with_context(|| format!("failed to read stats for collection {name}"))?
+                .row_count;
             out.push(CollectionInfo {
                 name: name.clone(),
                 row_count,

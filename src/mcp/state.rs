@@ -216,52 +216,7 @@ impl ContextState {
             .search(collection, &query_embedding.vector, limit)
             .await?;
 
-        Ok(hits
-            .into_iter()
-            .map(|hit| {
-                let file_path = hit
-                    .metadata
-                    .get("file_path")
-                    .and_then(|v| v.as_str())
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
-                let relative_path = hit
-                    .metadata
-                    .get("relative_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let start_line = hit
-                    .metadata
-                    .get("start_line")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                let end_line = hit
-                    .metadata
-                    .get("end_line")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                let language = hit
-                    .metadata
-                    .get("language")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                SearchResult {
-                    chunk: CodeChunk {
-                        id: hit.id,
-                        content: hit.content,
-                        file_path,
-                        relative_path,
-                        start_line,
-                        end_line,
-                        language,
-                    },
-                    score: hit.score,
-                }
-            })
-            .collect())
+        Ok(hits.into_iter().map(vector_hit_to_result).collect())
     }
 
     pub async fn ensure_collection(&self, path: &Path) -> Result<String> {
@@ -290,6 +245,52 @@ impl ContextState {
 
     pub fn split_files(&self, paths: &[PathBuf]) -> Result<Vec<CodeChunk>> {
         self.splitter.split_files(paths)
+    }
+}
+
+/// Convert a vector-store hit (Milvus or local) into the shared search result
+/// shape used by single-repo and fleet search.
+pub(crate) fn vector_hit_to_result(hit: crate::vectordb::SearchHit) -> SearchResult {
+    let file_path = hit
+        .metadata
+        .get("file_path")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let relative_path = hit
+        .metadata
+        .get("relative_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let start_line = hit
+        .metadata
+        .get("start_line")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let end_line = hit
+        .metadata
+        .get("end_line")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let language = hit
+        .metadata
+        .get("language")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    SearchResult {
+        chunk: CodeChunk {
+            id: hit.id,
+            content: hit.content,
+            file_path,
+            relative_path,
+            start_line,
+            end_line,
+            language,
+        },
+        score: hit.score,
     }
 }
 

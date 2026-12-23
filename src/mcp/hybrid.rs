@@ -70,7 +70,7 @@ fn sort_fused_hits(hits: &mut [HybridHit]) {
     });
 }
 
-fn filter_hits(hits: Vec<HybridHit>, extension_filter: &[String]) -> Vec<HybridHit> {
+pub(crate) fn filter_hits(hits: Vec<HybridHit>, extension_filter: &[String]) -> Vec<HybridHit> {
     if extension_filter.is_empty() {
         return hits;
     }
@@ -119,7 +119,7 @@ fn merge_ranked_hits(fused: &mut HashMap<String, HybridHit>, hits: Vec<HybridHit
     }
 }
 
-fn hit_key(chunk: &CodeChunk) -> String {
+pub(crate) fn hit_key(chunk: &CodeChunk) -> String {
     if !chunk.id.is_empty() {
         let canonical_id = chunk
             .id

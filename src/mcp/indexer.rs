@@ -325,9 +325,13 @@ async fn run_index_codebase(
                         if let Some(count) = completed_vector_count(&previous_status) {
                             count
                         } else {
-                            vector_row_count(state, &collection_name)
-                                .await
-                                .unwrap_or(previous_status.vectors_inserted)
+                            match vector_row_count(state, &collection_name).await {
+                                Ok(count) => count,
+                                Err(err) => {
+                                    update_status_failed(state, path).await;
+                                    return Err(err);
+                                }
+                            }
                         }
                     } else {
                         0
@@ -462,7 +466,13 @@ async fn run_index_codebase(
         }
 
         let vectors_inserted = if embeddings_enabled {
-            vector_row_count(state, &collection_name).await.unwrap_or(0)
+            match vector_row_count(state, &collection_name).await {
+                Ok(count) => count,
+                Err(err) => {
+                    update_status_failed(state, path).await;
+                    return Err(err);
+                }
+            }
         } else {
             0
         };
@@ -750,13 +760,18 @@ async fn run_index_codebase(
     };
     warnings.append(&mut embedding_warnings);
     if embeddings_enabled {
-        if let Some(row_count) = vector_row_count(state, &collection_name).await {
-            if full_reindex && row_count != vectors_inserted {
-                warnings.push(format!(
-                    "Vector store stats report {} rows after {} accepted inserts; preserving the insert response count",
-                    row_count, vectors_inserted
-                ));
+        let row_count = match vector_row_count(state, &collection_name).await {
+            Ok(row_count) => row_count,
+            Err(err) => {
+                update_status_failed(state, path).await;
+                return Err(err);
             }
+        };
+        if full_reindex && row_count != vectors_inserted {
+            warnings.push(format!(
+                "Vector store stats report {} rows after {} accepted inserts; preserving the insert response count",
+                row_count, vectors_inserted
+            ));
         }
     }
     if embeddings_enabled && vectors_inserted < embeddings_generated {
@@ -952,18 +967,17 @@ async fn update_status_completed_counts(
     let _ = state.manifest_store.write_status(path, &status);
 }
 
-async fn vector_row_count(state: &IndexerState, collection_name: &str) -> Option<usize> {
-    match state.vector_store.collection_stats(collection_name).await {
-        Ok(stats) => Some(checked_vector_row_count(stats.row_count)),
-        Err(err) => {
-            debug!(
-                collection = collection_name,
-                error = %err,
-                "Unable to read vector row count"
-            );
-            None
-        }
-    }
+async fn vector_row_count(state: &IndexerState, collection_name: &str) -> Result<usize> {
+    let stats = state
+        .vector_store
+        .collection_stats(collection_name)
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read vector row count for collection {collection_name}: {err}"
+            )
+        })?;
+    Ok(checked_vector_row_count(stats.row_count))
 }
 
 fn completed_vector_count(status: &IndexStatus) -> Option<usize> {
@@ -1305,6 +1319,13 @@ mod tests {
                     "code": 0
                 }),
             ),
+            (
+                "/v2/vectordb/collections/get_stats",
+                serde_json::json!({
+                    "code": 0,
+                    "data": {"rowCount": 0}
+                }),
+            ),
         ]))
         .await
     }
@@ -1312,6 +1333,7 @@ mod tests {
     #[derive(Default)]
     struct MockMilvusState {
         has_collection: bool,
+        stats_error: bool,
     }
 
     async fn spawn_stateful_mock_milvus_server(
@@ -1340,6 +1362,12 @@ mod tests {
                 } else if request_line.contains("/v2/vectordb/collections/drop") {
                     state.lock().unwrap().has_collection = false;
                     json!({ "code": 0 }).to_string()
+                } else if request_line.contains("/v2/vectordb/collections/get_stats") {
+                    if state.lock().unwrap().stats_error {
+                        json!({ "code": 500, "message": "stats backend down" }).to_string()
+                    } else {
+                        json!({ "code": 0, "data": { "rowCount": 0 } }).to_string()
+                    }
                 } else if request_line.contains("/v2/vectordb/entities/insert")
                     || request_line.contains("/v2/vectordb/entities/upsert")
                     || request_line.contains("/v2/vectordb/entities/delete")
@@ -1427,6 +1455,8 @@ mod tests {
                         deletes.lock().unwrap().push(payload);
                     }
                     json!({ "code": 0, "data": { "deleteCount": 0 } }).to_string()
+                } else if request_line.contains("/v2/vectordb/collections/get_stats") {
+                    json!({ "code": 0, "data": { "rowCount": 0 } }).to_string()
                 } else {
                     json!({ "code": 404, "message": "not found" }).to_string()
                 };
@@ -2385,5 +2415,101 @@ mod tests {
         assert_eq!(result.embeddings_generated, 0);
         assert_eq!(result.vectors_inserted, 0);
         assert!(result.chunks_created > 0);
+    }
+
+    #[tokio::test]
+    async fn test_vector_row_count_returns_live_count() {
+        let milvus = spawn_mock_json_server(HashMap::from([(
+            "/v2/vectordb/collections/get_stats",
+            serde_json::json!({"code": 0, "data": {"rowCount": 42}}),
+        )]))
+        .await;
+        let temp_dir = TempDir::new().unwrap();
+        let state =
+            make_test_indexer_state(temp_dir.path(), "http://127.0.0.1:1", &milvus.base_url, 3);
+
+        assert_eq!(vector_row_count(&state, "col").await.unwrap(), 42);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_vector_row_count_surfaces_backend_error() {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+        let temp_dir = TempDir::new().unwrap();
+        let state = make_test_indexer_state(temp_dir.path(), &dead_url, &dead_url, 3);
+
+        let err = vector_row_count(&state, "missing_collection")
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("failed to read vector row count for collection missing_collection"));
+    }
+
+    #[tokio::test]
+    async fn test_index_surfaces_vector_stats_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("main.py"), "def add(a, b):\n    return a + b\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState {
+            stats_error: true,
+            ..MockMilvusState::default()
+        }));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        let err = index_codebase(&state, root, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to read vector row count"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("stats backend down"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        embedding.wait().await;
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_incremental_noop_update_does_not_substitute_stale_vector_count() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("main.py"), "def add(a, b):\n    return a + b\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState::default()));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state.clone()).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        index_codebase(&state, root, false).await.unwrap();
+        // Drop the persisted status so previous_status is the zero default
+        // while the manifest still matches the unchanged files.
+        fs::remove_file(root.join(".sindexer").join("index-status.json")).unwrap();
+        milvus_state.lock().unwrap().stats_error = true;
+
+        let err = update_codebase_index(&state, root).await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to read vector row count"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("stats backend down"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        embedding.wait().await;
+        milvus.wait().await;
     }
 }

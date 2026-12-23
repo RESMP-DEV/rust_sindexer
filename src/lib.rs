@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod embedding;
 pub mod exclusions;
+pub mod fleet;
 pub mod lexical;
 pub mod mcp;
 pub mod overview;

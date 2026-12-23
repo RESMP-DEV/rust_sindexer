@@ -416,6 +416,17 @@ impl Embedder {
         }
     }
 
+    /// Embed a search query (applies the configured query prefix). Fleet
+    /// search calls this once and reuses the vector for every root.
+    pub async fn embed_query(&self, text: &str) -> Result<EmbeddingVector> {
+        match self {
+            Self::Http(client) => client.embed(text).await,
+            Self::Disabled => {
+                anyhow::bail!("Embedding is disabled. Set EMBEDDING_URL to enable semantic search.")
+            }
+        }
+    }
+
     pub async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingVector>> {
         match self {
             Self::Http(client) => client.embed_batch(texts).await,

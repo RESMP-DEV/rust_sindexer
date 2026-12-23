@@ -134,7 +134,7 @@ fn load_uncached() -> Result<Vec<Exclusion>> {
     load_from(&file)
 }
 
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
@@ -196,7 +196,13 @@ pub fn find_in(exclusions: &[Exclusion], path: &Path) -> Option<Exclusion> {
 
 /// Refuse a hard-excluded path; warn for a soft-excluded one.
 pub fn check_access(path: &Path, action: &str) -> Result<()> {
-    if let Some(exclusion) = find(path)? {
+    check_access_in(&load()?, path, action)
+}
+
+/// Refuse a hard-excluded path; warn for a soft-excluded one, using an
+/// already loaded exclusion list.
+pub fn check_access_in(exclusions: &[Exclusion], path: &Path, action: &str) -> Result<()> {
+    if let Some(exclusion) = find_in(exclusions, path) {
         match exclusion.mode {
             ExclusionMode::Hard => {
                 return Err(anyhow!(
