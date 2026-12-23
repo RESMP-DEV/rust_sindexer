@@ -208,14 +208,18 @@ async fn run_index_codebase(
         }
     }
     let embeddings_enabled = state.embedder.is_enabled();
-    let previous_status_before_index = match state.manifest_store.load_status(path) {
-        Ok(status) => status,
-        Err(error) => {
-            let mut status = state.indexing_status.write().await;
-            if status.status != IndexState::Indexing {
-                status.status = IndexState::Failed;
+    let previous_status_before_index = if force {
+        None
+    } else {
+        match state.manifest_store.load_status(path) {
+            Ok(status) => status,
+            Err(error) => {
+                let mut status = state.indexing_status.write().await;
+                if status.status != IndexState::Indexing {
+                    status.status = IndexState::Failed;
+                }
+                return Err(error).context("Failed to load index status");
             }
-            return Err(error).context("Failed to load index status");
         }
     };
 
@@ -291,17 +295,25 @@ async fn run_index_codebase(
 
                 cached_fingerprints = Some(fingerprints);
 
-                if embeddings_enabled
-                    && !state.vector_store.has_collection(&collection_name).await?
-                {
-                    warn!(
-                        collection = %collection_name,
-                        "Scoped vector collection is missing; rebuilding this codebase index"
-                    );
-                    warnings.push(format!(
+                if embeddings_enabled {
+                    let collection_exists =
+                        match state.vector_store.has_collection(&collection_name).await {
+                            Ok(exists) => exists,
+                            Err(e) => {
+                                update_status_failed(state, path).await;
+                                return Err(e).context("Failed to check vector collection");
+                            }
+                        };
+                    if !collection_exists {
+                        warn!(
+                            collection = %collection_name,
+                            "Scoped vector collection is missing; rebuilding this codebase index"
+                        );
+                        warnings.push(format!(
                         "scoped vector collection {collection_name} was missing; rebuilt this codebase index"
                     ));
-                    full_reindex = true;
+                        full_reindex = true;
+                    }
                 }
 
                 if !full_reindex {
@@ -1019,7 +1031,8 @@ async fn vector_row_count(state: &IndexerState, collection_name: &str) -> Result
 }
 
 fn completed_vector_count(status: &IndexStatus) -> Option<usize> {
-    (status.status == IndexState::Completed && status.vectors_inserted > 0)
+    (matches!(status.status, IndexState::Completed | IndexState::Failed)
+        && status.vectors_inserted > 0)
         .then_some(status.vectors_inserted)
 }
 
@@ -1271,6 +1284,13 @@ mod tests {
         };
         assert_eq!(completed_vector_count(&completed), Some(33_345));
 
+        let failed = IndexStatus {
+            vectors_inserted: 33_345,
+            status: IndexState::Failed,
+            ..IndexStatus::default()
+        };
+        assert_eq!(completed_vector_count(&failed), Some(33_345));
+
         let indexing = IndexStatus {
             vectors_inserted: 33_345,
             status: IndexState::Indexing,
@@ -1284,6 +1304,54 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_force_index_recovers_from_malformed_persisted_status() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::create_dir_all(root.join(".sindexer")).unwrap();
+        fs::write(root.join(".sindexer/index-status.json"), "{not-json").unwrap();
+        fs::write(root.join("main.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+
+        let state = make_lexical_indexer_state(root);
+        let result = index_codebase(&state, root, true).await.unwrap();
+
+        assert!(result.lexical_only);
+        assert_eq!(result.files_processed, 1);
+        assert_eq!(state.get_status().await.status, IndexState::Completed);
+        let persisted = state.manifest_store.load_status(root).unwrap().unwrap();
+        assert_eq!(persisted.status, IndexState::Completed);
+    }
+
+    #[tokio::test]
+    async fn test_missing_collection_error_marks_failed_after_indexing_starts() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("main.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState::default()));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state.clone()).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        index_codebase(&state, root, false).await.unwrap();
+        milvus_state.lock().unwrap().has_error = true;
+        let err = index_codebase(&state, root, false).await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Failed to check vector collection"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        embedding.wait().await;
+        milvus.wait().await;
     }
 
     #[test]
@@ -1371,6 +1439,7 @@ mod tests {
     #[derive(Default)]
     struct MockMilvusState {
         has_collection: bool,
+        has_error: bool,
         stats_error: bool,
         deletes: Vec<serde_json::Value>,
     }
@@ -1394,8 +1463,12 @@ mod tests {
                 let request_body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
 
                 let response_body = if request_line.contains("/v2/vectordb/collections/has") {
-                    let has = state.lock().unwrap().has_collection;
-                    json!({ "code": 0, "data": { "has": has } }).to_string()
+                    if state.lock().unwrap().has_error {
+                        json!({ "code": 500, "message": "has backend down" }).to_string()
+                    } else {
+                        let has = state.lock().unwrap().has_collection;
+                        json!({ "code": 0, "data": { "has": has } }).to_string()
+                    }
                 } else if request_line.contains("/v2/vectordb/collections/create") {
                     state.lock().unwrap().has_collection = true;
                     json!({ "code": 0 }).to_string()
@@ -2651,23 +2724,5 @@ mod tests {
 
         embedding.wait().await;
         milvus.wait().await;
-    }
-
-    #[tokio::test]
-    async fn test_load_status_error_does_not_clobber_active_indexing() {
-        let temp_dir = TempDir::new().unwrap();
-        let root = temp_dir.path();
-        let cache_dir = TempDir::new().unwrap();
-        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
-        fs::create_dir_all(root.join(".sindexer").join("index-status.json")).unwrap();
-        let state = make_lexical_indexer_state(root);
-        state.indexing_status.write().await.status = IndexState::Indexing;
-
-        let err = index_codebase(&state, root, true).await.unwrap_err();
-        assert!(
-            err.to_string().contains("Failed to load index status"),
-            "unexpected error: {err}"
-        );
-        assert_eq!(state.get_status().await.status, IndexState::Indexing);
     }
 }

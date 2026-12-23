@@ -747,6 +747,9 @@ impl CodebaseTools {
                     )
                 })?;
             if !exists {
+                let mut status = self.state.get_status(&path);
+                let claims_persisted_vectors =
+                    status.status == IndexState::Completed && status.vectors_inserted > 0;
                 if claims_persisted_vectors {
                     status = IndexStatus::default();
                 }
@@ -1105,6 +1108,32 @@ mod tests {
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
+        });
+
+        MockHttpServer {
+            base_url: format!("http://{addr}"),
+            handle,
+        }
+    }
+
+    async fn spawn_delayed_has_collection_server(delay: Duration) -> MockHttpServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(MOCK_SERVER_IDLE_TIMEOUT, listener.accept()).await
+            else {
+                return;
+            };
+            tokio::time::sleep(delay).await;
+            let _ = read_http_request(&mut stream).await;
+            let body = json!({"code": 0, "data": {"has": false}}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
         });
 
         MockHttpServer {
@@ -1670,6 +1699,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status.status, IndexState::Failed);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_rereads_status_after_collection_check() {
+        let milvus = spawn_delayed_has_collection_server(Duration::from_millis(150)).await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                vectors_inserted: 1,
+                status: IndexState::Completed,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state.clone());
+
+        let updater = tokio::spawn({
+            let state = state.clone();
+            let path = path.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                state.set_status(
+                    path,
+                    IndexStatus {
+                        total_files: 2,
+                        status: IndexState::Completed,
+                        ..IndexStatus::default()
+                    },
+                );
+            }
+        });
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        updater.await.unwrap();
+
+        assert_eq!(status.status, IndexState::Completed);
+        assert_eq!(status.total_files, 2);
+        assert_eq!(status.vectors_inserted, 0);
         milvus.wait().await;
     }
 

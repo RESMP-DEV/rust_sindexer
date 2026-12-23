@@ -177,8 +177,16 @@ impl Sindexer {
     }
 
     #[instrument(skip(self, query), fields(path = %path.display(), query_len = query.len()))]
-    pub async fn search(&self, path: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let outcome = self.search_with_options(path, query, limit, false).await?;
+    pub async fn search(
+        &self,
+        path: &Path,
+        query: &str,
+        limit: usize,
+        extensions: &[String],
+    ) -> Result<Vec<SearchHit>> {
+        let outcome = self
+            .search_with_options(path, query, limit, extensions, false)
+            .await?;
         Ok(outcome.hits)
     }
 
@@ -187,6 +195,7 @@ impl Sindexer {
         path: &Path,
         query: &str,
         limit: usize,
+        extensions: &[String],
         allow_degraded: bool,
     ) -> Result<SearchOutcome> {
         validate_directory(path)?;
@@ -195,7 +204,7 @@ impl Sindexer {
         }
 
         let start = Instant::now();
-        debug!(limit, allow_degraded, "Search request");
+        debug!(limit, extensions = ?extensions, allow_degraded, "Search request");
 
         let collection = collection_name_from_path(path);
 
@@ -256,7 +265,7 @@ impl Sindexer {
 
         let options = HybridFusionOptions {
             limit,
-            extension_filter: Vec::new(),
+            extension_filter: extensions.to_vec(),
         };
         let combined =
             combine_backend_hits(vector_hits, lexical_hits, query, &options, allow_degraded)?;
@@ -445,15 +454,26 @@ mod tests {
         let repo_dir = tempfile::tempdir().unwrap();
         let lexical_index = LexicalIndex::create(repo_dir.path()).unwrap();
         lexical_index
-            .insert_chunks(&[crate::types::CodeChunk {
-                id: "chunk-api-test".to_string(),
-                content: "fn calculate_score(value: i32) -> i32 { value + 1 }".to_string(),
-                file_path: repo_dir.path().join("src/lib.rs"),
-                relative_path: "src/lib.rs".to_string(),
-                start_line: 1,
-                end_line: 1,
-                language: "rust".to_string(),
-            }])
+            .insert_chunks(&[
+                crate::types::CodeChunk {
+                    id: "chunk-api-test-rs".to_string(),
+                    content: "fn calculate_score(value: i32) -> i32 { value + 1 }".to_string(),
+                    file_path: repo_dir.path().join("src/lib.rs"),
+                    relative_path: "src/lib.rs".to_string(),
+                    start_line: 1,
+                    end_line: 1,
+                    language: "rust".to_string(),
+                },
+                crate::types::CodeChunk {
+                    id: "chunk-api-test-py".to_string(),
+                    content: "def calculate_score(value): return value + 1".to_string(),
+                    file_path: repo_dir.path().join("calculate.py"),
+                    relative_path: "calculate.py".to_string(),
+                    start_line: 1,
+                    end_line: 1,
+                    language: "python".to_string(),
+                },
+            ])
             .unwrap();
 
         let sindexer = Sindexer::with_components(
@@ -462,18 +482,55 @@ mod tests {
             VectorStore::Local(LocalStore::new()),
         );
         let err = sindexer
-            .search(repo_dir.path(), "calculate_score", 5)
+            .search(repo_dir.path(), "calculate_score", 5, &[])
             .await
             .unwrap_err();
         assert!(err.to_string().contains("vector backend disabled"));
 
-        let outcome = sindexer
-            .search_with_options(repo_dir.path(), "calculate_score", 5, true)
+        let unfiltered = sindexer
+            .search_with_options(repo_dir.path(), "calculate_score", 5, &[], true)
             .await
             .unwrap();
-        assert!(outcome.degraded);
-        assert_eq!(outcome.backend_errors, vec!["vector backend disabled"]);
-        assert_eq!(outcome.hits.len(), 1);
-        assert_eq!(outcome.hits[0].relative_path, "src/lib.rs");
+        assert_eq!(unfiltered.hits.len(), 2);
+
+        let rust_only = sindexer
+            .search_with_options(
+                repo_dir.path(),
+                "calculate_score",
+                5,
+                &["rs".to_string()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(rust_only.degraded);
+        assert_eq!(rust_only.backend_errors, vec!["vector backend disabled"]);
+        assert_eq!(
+            rust_only
+                .hits
+                .iter()
+                .map(|hit| hit.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/lib.rs"]
+        );
+
+        let python_only = sindexer
+            .search_with_options(
+                repo_dir.path(),
+                "calculate_score",
+                5,
+                &["py".to_string()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            python_only
+                .hits
+                .iter()
+                .map(|hit| hit.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["calculate.py"]
+        );
     }
 }
