@@ -40,6 +40,14 @@ pub struct SearchHit {
     pub score: f32,
 }
 
+/// Search hits plus backend health metadata from a degraded search.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub degraded: bool,
+    pub backend_errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionInfo {
     pub name: String,
@@ -169,21 +177,25 @@ impl Sindexer {
     }
 
     #[instrument(skip(self, query), fields(path = %path.display(), query_len = query.len()))]
-    pub async fn search(
+    pub async fn search(&self, path: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let outcome = self.search_with_options(path, query, limit, false).await?;
+        Ok(outcome.hits)
+    }
+
+    pub async fn search_with_options(
         &self,
         path: &Path,
         query: &str,
         limit: usize,
-        extensions: &[String],
         allow_degraded: bool,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<SearchOutcome> {
         validate_directory(path)?;
         if limit == 0 {
             bail!("limit must be greater than 0");
         }
 
         let start = Instant::now();
-        debug!(limit, extensions = ?extensions, "Search request");
+        debug!(limit, allow_degraded, "Search request");
 
         let collection = collection_name_from_path(path);
 
@@ -244,7 +256,7 @@ impl Sindexer {
 
         let options = HybridFusionOptions {
             limit,
-            extension_filter: extensions.to_vec(),
+            extension_filter: Vec::new(),
         };
         let combined =
             combine_backend_hits(vector_hits, lexical_hits, query, &options, allow_degraded)?;
@@ -255,7 +267,7 @@ impl Sindexer {
             "Search completed"
         );
 
-        Ok(combined
+        let hits = combined
             .hits
             .into_iter()
             .map(|hit| SearchHit {
@@ -267,7 +279,12 @@ impl Sindexer {
                 language: hit.chunk.language,
                 score: hit.score,
             })
-            .collect())
+            .collect::<Vec<_>>();
+        Ok(SearchOutcome {
+            hits,
+            degraded: combined.degraded,
+            backend_errors: combined.backend_errors,
+        })
     }
 
     pub fn status(&self, path: &Path) -> IndexStatus {
@@ -415,3 +432,48 @@ fn create_indexer_state(state: &SharedState, root_path: &Path) -> Arc<IndexerSta
 }
 
 use crate::mcp::indexer as agent;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn search_with_options_surfaces_degraded_backend_metadata() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let _cache_guard =
+            crate::lexical::test_support::set_test_cache_dir_async(cache_dir.path()).await;
+        let repo_dir = tempfile::tempdir().unwrap();
+        let lexical_index = LexicalIndex::create(repo_dir.path()).unwrap();
+        lexical_index
+            .insert_chunks(&[crate::types::CodeChunk {
+                id: "chunk-api-test".to_string(),
+                content: "fn calculate_score(value: i32) -> i32 { value + 1 }".to_string(),
+                file_path: repo_dir.path().join("src/lib.rs"),
+                relative_path: "src/lib.rs".to_string(),
+                start_line: 1,
+                end_line: 1,
+                language: "rust".to_string(),
+            }])
+            .unwrap();
+
+        let sindexer = Sindexer::with_components(
+            Config::default(),
+            Embedder::Disabled,
+            VectorStore::Local(LocalStore::new()),
+        );
+        let err = sindexer
+            .search(repo_dir.path(), "calculate_score", 5)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("vector backend disabled"));
+
+        let outcome = sindexer
+            .search_with_options(repo_dir.path(), "calculate_score", 5, true)
+            .await
+            .unwrap();
+        assert!(outcome.degraded);
+        assert_eq!(outcome.backend_errors, vec!["vector backend disabled"]);
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].relative_path, "src/lib.rs");
+    }
+}

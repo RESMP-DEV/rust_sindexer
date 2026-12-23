@@ -724,6 +724,13 @@ impl CodebaseTools {
 
         let mut status = self.state.get_status(&path);
         {
+            let request_live_rows = should_request_live_rows(&status);
+            let claims_persisted_vectors =
+                status.status == IndexState::Completed && status.vectors_inserted > 0;
+            if !request_live_rows && !claims_persisted_vectors {
+                return Ok(Json(status));
+            }
+
             let requested_from_idle = status.status == IndexState::Idle;
             let collection = collection_name_from_path(&path);
             let exists = self
@@ -740,7 +747,7 @@ impl CodebaseTools {
                     )
                 })?;
             if !exists {
-                if status.status != IndexState::Idle {
+                if claims_persisted_vectors {
                     status = IndexStatus::default();
                 }
                 return Ok(Json(status));
@@ -1590,6 +1597,124 @@ mod tests {
         assert_eq!(status.processed_files, 0);
         assert_eq!(status.total_chunks, 0);
         assert_eq!(status.embeddings_generated, 0);
+        assert_eq!(status.vectors_inserted, 0);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_preserves_indexing_when_collection_missing() {
+        let milvus = spawn_mock_json_server_map_with_limit(HashMap::new(), 0).await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                processed_files: 3,
+                status: IndexState::Indexing,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Indexing);
+        assert_eq!(status.processed_files, 3);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_preserves_failed_when_collection_missing() {
+        let milvus = spawn_mock_json_server_map_with_limit(HashMap::new(), 0).await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                status: IndexState::Failed,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Failed);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_preserves_lexical_completed_when_collection_missing() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({"code": 0, "data": {"has": false}}),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                total_files: 2,
+                processed_files: 2,
+                total_chunks: 1,
+                status: IndexState::Completed,
+                ..IndexStatus::default()
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Completed);
         assert_eq!(status.vectors_inserted, 0);
         milvus.wait().await;
     }

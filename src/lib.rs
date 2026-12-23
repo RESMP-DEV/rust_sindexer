@@ -13,4 +13,4 @@ pub mod usage;
 pub mod vectordb;
 pub mod walker;
 
-pub use api::Sindexer;
+pub use api::{SearchOutcome, Sindexer};

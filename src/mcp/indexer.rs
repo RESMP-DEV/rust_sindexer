@@ -201,22 +201,23 @@ async fn run_index_codebase(
     crate::exclusions::check_access(path, action)?;
     let start = Instant::now();
     let mut warnings = Vec::new();
-    let embeddings_enabled = state.embedder.is_enabled();
-    let previous_status_before_index = match state.manifest_store.load_status(path) {
-        Ok(status) => status,
-        Err(error) => {
-            let mut status = state.indexing_status.write().await;
-            status.status = IndexState::Failed;
-            return Err(error).context("Failed to load index status");
-        }
-    };
-
     {
         let status = state.indexing_status.read().await;
         if status.status == IndexState::Indexing && (!force || incremental_only) {
             anyhow::bail!("Indexing already in progress");
         }
     }
+    let embeddings_enabled = state.embedder.is_enabled();
+    let previous_status_before_index = match state.manifest_store.load_status(path) {
+        Ok(status) => status,
+        Err(error) => {
+            let mut status = state.indexing_status.write().await;
+            if status.status != IndexState::Indexing {
+                status.status = IndexState::Failed;
+            }
+            return Err(error).context("Failed to load index status");
+        }
+    };
 
     {
         let mut status = state.indexing_status.write().await;
@@ -2650,5 +2651,23 @@ mod tests {
 
         embedding.wait().await;
         milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_status_error_does_not_clobber_active_indexing() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::create_dir_all(root.join(".sindexer").join("index-status.json")).unwrap();
+        let state = make_lexical_indexer_state(root);
+        state.indexing_status.write().await.status = IndexState::Indexing;
+
+        let err = index_codebase(&state, root, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to load index status"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Indexing);
     }
 }
