@@ -15,6 +15,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use tokio::task;
 
 use crate::exclusions::{self, Exclusion};
@@ -75,6 +76,11 @@ pub struct FleetSearchResults {
     pub backend_errors: Vec<String>,
     pub roots_searched: usize,
     pub roots_skipped: usize,
+    /// Roots skipped because neither backend had an index. `roots_skipped`
+    /// additionally counts resolution-time exclusions and duplicates.
+    pub roots_skipped_unindexed: usize,
+    pub embed_ms: u64,
+    pub search_ms: u64,
     pub results: Vec<FleetHit>,
 }
 
@@ -98,6 +104,9 @@ pub struct FleetSearchError {
     pub backend_errors: Vec<String>,
     pub roots_searched: usize,
     pub roots_skipped: usize,
+    pub roots_skipped_unindexed: usize,
+    pub embed_ms: u64,
+    pub search_ms: u64,
 }
 
 impl fmt::Display for FleetSearchError {
@@ -271,6 +280,7 @@ pub async fn search(
     } = resolve_roots(targets_file, include_roots)?;
     let mut backend_errors: Vec<String> = Vec::new();
 
+    let embed_started = Instant::now();
     let query_vector = if state.embedder.is_enabled() {
         match state.embedder.embed_query(query).await {
             Ok(vector) => Some(Arc::new(vector.vector)),
@@ -285,9 +295,11 @@ pub async fn search(
         );
         None
     };
+    let embed_ms = embed_started.elapsed().as_millis() as u64;
 
     let query: Arc<str> = Arc::from(query);
     let per_root_limit = limit;
+    let search_started = Instant::now();
     let completed: Vec<RootSearch> = futures::stream::iter(roots.into_iter().map(|target| {
         search_root(
             state.clone(),
@@ -303,6 +315,7 @@ pub async fn search(
 
     let mut roots_searched = 0usize;
     let mut roots_skipped = resolve_skipped;
+    let mut roots_skipped_unindexed = 0usize;
     let mut survivors: Vec<RootSearch> = Vec::with_capacity(completed.len());
     for root_search in completed {
         if let RootBackend::Failed(message) = &root_search.vector {
@@ -326,6 +339,11 @@ pub async fn search(
             survivors.push(root_search);
         } else {
             roots_skipped += 1;
+            let has_failed = matches!(root_search.vector, RootBackend::Failed(_))
+                || matches!(root_search.lexical, RootBackend::Failed(_));
+            if !has_failed {
+                roots_skipped_unindexed += 1;
+            }
         }
     }
 
@@ -338,6 +356,9 @@ pub async fn search(
             backend_errors: errors,
             roots_searched,
             roots_skipped,
+            roots_skipped_unindexed,
+            embed_ms,
+            search_ms: search_started.elapsed().as_millis() as u64,
         }
         .into());
     }
@@ -346,20 +367,57 @@ pub async fn search(
             backend_errors,
             roots_searched,
             roots_skipped,
+            roots_skipped_unindexed,
+            embed_ms,
+            search_ms: search_started.elapsed().as_millis() as u64,
         }
         .into());
     }
 
     let degraded = !backend_errors.is_empty();
     let results = fuse_fleet_hits(survivors, extensions, limit);
+    let search_ms = search_started.elapsed().as_millis() as u64;
     Ok(FleetSearchResults {
         count: results.len(),
         degraded,
         backend_errors,
         roots_searched,
         roots_skipped,
+        roots_skipped_unindexed,
+        embed_ms,
+        search_ms,
         results,
     })
+}
+
+/// Measure a fused fleet hit list: excerpt volume returned versus the
+/// on-disk size of the unique files the hits point at (fleet hits carry
+/// absolute resolved paths). File sizes are best-effort — missing files
+/// contribute zero.
+pub fn measure_fleet_hits(hits: &[FleetHit]) -> crate::usage::HitMetrics {
+    let mut files: HashSet<&Path> = HashSet::new();
+    let mut excerpt_chars = 0usize;
+    let mut hit_file_bytes = 0u64;
+    let mut top_hit_file_bytes = 0u64;
+    for (index, hit) in hits.iter().enumerate() {
+        excerpt_chars += hit.content.chars().count();
+        let size = std::fs::metadata(&hit.file_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        if index == 0 {
+            top_hit_file_bytes = size;
+        }
+        if files.insert(hit.file_path.as_path()) {
+            hit_file_bytes += size;
+        }
+    }
+    crate::usage::HitMetrics {
+        results: hits.len(),
+        excerpt_chars,
+        hit_files: files.len(),
+        hit_file_bytes,
+        top_hit_file_bytes,
+    }
 }
 
 async fn search_root(

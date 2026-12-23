@@ -22,6 +22,7 @@ use crate::embedding::{Embedder, EmbeddingClient, EmbeddingConfig};
 use crate::lexical::LexicalIndex;
 use crate::splitter::{CodeSplitter, Config as SplitterConfig};
 use crate::types::{CodeChunk, EmbeddingVector, IndexState, IndexStatus};
+use crate::usage::IndexPartialCounts;
 use crate::vectordb::client::milvus_id_for_chunk_id;
 use crate::vectordb::{
     collection_name_from_path, InsertRow, LocalStore, MilvusClient, VectorStore,
@@ -125,6 +126,41 @@ pub struct IndexResult {
     pub duration_ms: u64,
     pub warnings: Vec<String>,
     pub lexical_only: bool,
+}
+
+/// Index failure carrying the run's partial progress, so usage telemetry
+/// records what the run actually completed instead of fabricated zeros.
+/// Downcastable off the returned `anyhow::Error` by the CLI/MCP wrappers.
+#[derive(Debug)]
+pub struct IndexRunError {
+    pub message: String,
+    pub progress: IndexPartialCounts,
+}
+
+impl std::fmt::Display for IndexRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for IndexRunError {}
+
+fn index_run_error(
+    message: impl Into<String>,
+    files_processed: usize,
+    chunks_created: usize,
+    embeddings_generated: usize,
+    vectors_inserted: usize,
+) -> anyhow::Error {
+    anyhow::Error::new(IndexRunError {
+        message: message.into(),
+        progress: IndexPartialCounts {
+            files_processed: Some(files_processed),
+            chunks_created: Some(chunks_created),
+            embeddings_generated: Some(embeddings_generated),
+            vectors_inserted: Some(vectors_inserted),
+        },
+    })
 }
 
 pub struct IndexerState {
@@ -637,6 +673,7 @@ async fn run_index_codebase(
     };
 
     let split_warnings = warnings.clone();
+    let files_to_index_count = files_to_index.len();
     let embedding_handle = async {
         if total_chunks == 0 || !embeddings_enabled {
             return Ok((0usize, 0usize, Vec::new()));
@@ -735,30 +772,48 @@ async fn run_index_codebase(
         }
 
         if !batch_failures.is_empty() {
-            anyhow::bail!(
-                "Streaming index failed after inserting {} vectors: {}",
+            return Err(index_run_error(
+                format!(
+                    "Streaming index failed after inserting {} vectors: {}",
+                    vectors_inserted,
+                    batch_failures.join("; ")
+                ),
+                files_to_index_count,
+                total_chunks,
+                embeddings_generated,
                 vectors_inserted,
-                batch_failures.join("; ")
-            );
+            ));
         }
 
         if embeddings_generated == 0 {
-            anyhow::bail!("Failed to generate any embeddings");
+            return Err(index_run_error(
+                "Failed to generate any embeddings",
+                files_to_index_count,
+                total_chunks,
+                embeddings_generated,
+                vectors_inserted,
+            ));
         }
 
         if vectors_inserted == 0 {
             let mut all_warnings = split_warnings.clone();
             all_warnings.extend(embedding_warnings.clone());
-            anyhow::bail!(
-                "Generated {} chunks and {} embeddings, but inserted 0 vectors{}",
+            return Err(index_run_error(
+                format!(
+                    "Generated {} chunks and {} embeddings, but inserted 0 vectors{}",
+                    total_chunks,
+                    embeddings_generated,
+                    if all_warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", all_warnings.join("; "))
+                    }
+                ),
+                files_to_index_count,
                 total_chunks,
                 embeddings_generated,
-                if all_warnings.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", all_warnings.join("; "))
-                }
-            );
+                vectors_inserted,
+            ));
         }
 
         Ok((embeddings_generated, vectors_inserted, embedding_warnings))
@@ -771,7 +826,16 @@ async fn run_index_codebase(
         .and_then(|r| r)
     {
         update_status_failed(state, path).await;
-        return Err(e).context("Failed to update lexical index");
+        return Err(IndexRunError {
+            message: format!("Failed to update lexical index: {e:#}"),
+            progress: IndexPartialCounts {
+                files_processed: Some(files_to_index_count),
+                chunks_created: Some(total_chunks),
+                embeddings_generated: None,
+                vectors_inserted: None,
+            },
+        }
+        .into());
     }
 
     let (embeddings_generated, vectors_inserted, mut embedding_warnings) = match embedding_result {
@@ -807,11 +871,24 @@ async fn run_index_codebase(
                         error = %manifest_err,
                         "Failed to persist the applied index manifest after a vector stats error"
                     );
-                    anyhow::anyhow!(
+                    let message = anyhow::anyhow!(
                         "{err:#}; additionally failed to persist the applied index manifest: {manifest_err:#}"
+                    );
+                    index_run_error(
+                        message.to_string(),
+                        files_to_index_count,
+                        total_chunks,
+                        embeddings_generated,
+                        vectors_inserted,
                     )
                 } else {
-                    err
+                    index_run_error(
+                        format!("{err:#}"),
+                        files_to_index_count,
+                        total_chunks,
+                        embeddings_generated,
+                        vectors_inserted,
+                    )
                 };
                 update_status_failed(state, path).await;
                 return Err(return_err);
@@ -856,7 +933,13 @@ async fn run_index_codebase(
         },
     ) {
         update_status_failed(state, path).await;
-        return Err(e).context("Failed to write index manifest");
+        return Err(index_run_error(
+            format!("Failed to write index manifest: {e:#}"),
+            files_to_index_count,
+            total_chunks,
+            embeddings_generated,
+            vectors_inserted,
+        ));
     }
 
     {

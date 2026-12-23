@@ -103,11 +103,16 @@ fn log_mcp_index_usage(
         mode: "mcp",
         verb,
         repo: path,
-        files_processed: result.as_ref().map(|r| r.files_processed).unwrap_or(0),
-        chunks_created: result.as_ref().map(|r| r.chunks_created).unwrap_or(0),
+        files_processed: result.as_ref().ok().map(|r| r.files_processed),
+        chunks_created: result.as_ref().ok().map(|r| r.chunks_created),
         duration_ms: started.elapsed().as_millis() as u64,
         lexical_only: result.as_ref().map(|r| r.lexical_only).unwrap_or(false),
         error: result.as_ref().err().map(|err| err.to_string()).as_deref(),
+        partial: result
+            .as_ref()
+            .err()
+            .and_then(|err| err.downcast_ref::<indexer::IndexRunError>())
+            .map(|run_error| run_error.progress),
     });
 }
 
@@ -573,6 +578,7 @@ impl CodebaseTools {
                     metrics,
                     output_bytes,
                     error: None,
+                    fleet: None,
                 });
                 info!(result_count = results.count, "search_code completed");
                 Ok(Json(results))
@@ -588,6 +594,7 @@ impl CodebaseTools {
                     metrics: crate::usage::HitMetrics::default(),
                     output_bytes: 0,
                     error: Some(&message),
+                    fleet: None,
                 });
                 Err(err)
             }
