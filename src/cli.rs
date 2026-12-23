@@ -187,7 +187,12 @@ fn probe_local_embeddings() -> Option<usize> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     let addr: SocketAddr = "127.0.0.1:1234".parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)).ok()?;
+    // fallback-allowed: best-effort health probe for an optional local LM
+    // Studio endpoint; any connection failure means lexical-only mode.
+    let mut stream = match TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)) {
+        Ok(stream) => stream,
+        Err(_) => return None,
+    };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
     let body = r#"{"input":["sindexer dimension probe"]}"#;

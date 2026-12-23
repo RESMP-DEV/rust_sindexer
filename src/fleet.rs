@@ -58,6 +58,7 @@ pub struct NonGitRootTarget {
 pub struct FleetTarget {
     pub name: String,
     pub path: PathBuf,
+    pub collection_hint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +166,7 @@ pub(crate) fn resolve_targets(
         let candidate = FleetTarget {
             name: target.name,
             path: PathBuf::from(target.path),
+            collection_hint: None,
         };
         if !add_automatic_target(candidate, exclusions, &mut roots, &mut seen) {
             skipped += 1;
@@ -174,6 +176,7 @@ pub(crate) fn resolve_targets(
         let candidate = FleetTarget {
             name: target.name,
             path: PathBuf::from(target.path),
+            collection_hint: target.collection_hint,
         };
         if !add_automatic_target(candidate, exclusions, &mut roots, &mut seen) {
             skipped += 1;
@@ -186,7 +189,11 @@ pub(crate) fn resolve_targets(
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
-        let candidate = FleetTarget { name, path };
+        let candidate = FleetTarget {
+            name,
+            path,
+            collection_hint: None,
+        };
         if !add_unique(candidate, &mut roots, &mut seen) {
             skipped += 1;
         }
@@ -238,6 +245,7 @@ struct RootSearch {
 struct ScopedHit {
     repo: String,
     root: PathBuf,
+    collection: String,
     hit: HybridHit,
 }
 
@@ -361,7 +369,7 @@ async fn search_root(
     vector: Option<Arc<Vec<f32>>>,
     per_root_limit: usize,
 ) -> RootSearch {
-    let collection = collection_name_from_path(&target.path);
+    let collection = collection_for_target(&target);
     let vector_task = async {
         let Some(vector) = vector else {
             return RootBackend::Unavailable;
@@ -425,26 +433,42 @@ async fn search_root(
     }
 }
 
+/// Resolve the collection a target is indexed under: an explicit
+/// `collection_hint` from the targets file wins over path-derived identity.
+fn collection_for_target(target: &FleetTarget) -> String {
+    target
+        .collection_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| collection_name_from_path(&target.path))
+}
+
 fn fuse_fleet_hits(roots: Vec<RootSearch>, extensions: &[String], limit: usize) -> Vec<FleetHit> {
-    let mut vector_hits = Vec::new();
-    let mut lexical_hits = Vec::new();
+    let mut fused: HashMap<String, ScopedHit> = HashMap::new();
     for root in roots {
         let RootSearch {
             target,
             vector,
             lexical,
         } = root;
+        let collection = collection_for_target(&target);
+        // Rank each backend within its root so an earlier root's hit count
+        // cannot renumber a later root's backend ranks.
         if let RootBackend::Indexed(hits) = vector {
-            vector_hits.extend(scope_hits(&target, filter_hits(hits, extensions)));
+            merge_scoped_hits(
+                &mut fused,
+                scope_hits(&target, &collection, filter_hits(hits, extensions)),
+            );
         }
         if let RootBackend::Indexed(hits) = lexical {
-            lexical_hits.extend(scope_hits(&target, filter_hits(hits, extensions)));
+            merge_scoped_hits(
+                &mut fused,
+                scope_hits(&target, &collection, filter_hits(hits, extensions)),
+            );
         }
     }
-
-    let mut fused: HashMap<String, ScopedHit> = HashMap::new();
-    merge_scoped_hits(&mut fused, vector_hits);
-    merge_scoped_hits(&mut fused, lexical_hits);
 
     let mut fused: Vec<ScopedHit> = fused.into_values().collect();
     fused.sort_by(|left, right| {
@@ -468,11 +492,12 @@ fn fuse_fleet_hits(roots: Vec<RootSearch>, extensions: &[String], limit: usize) 
     fused.into_iter().map(scoped_into_fleet_hit).collect()
 }
 
-fn scope_hits(target: &FleetTarget, hits: Vec<HybridHit>) -> Vec<ScopedHit> {
+fn scope_hits(target: &FleetTarget, collection: &str, hits: Vec<HybridHit>) -> Vec<ScopedHit> {
     hits.into_iter()
         .map(|hit| ScopedHit {
             repo: target.name.clone(),
             root: target.path.clone(),
+            collection: collection.to_string(),
             hit,
         })
         .collect()
@@ -483,7 +508,7 @@ fn merge_scoped_hits(fused: &mut HashMap<String, ScopedHit>, hits: Vec<ScopedHit
         let scope = format!(
             "{}\u{0}{}",
             exclusions::normalize(&scoped.root).display(),
-            collection_name_from_path(&scoped.root)
+            scoped.collection
         );
         let key = format!("{scope}\u{0}{}", hit_key(&scoped.hit.chunk));
         let rrf_score = 1.0 / (60.0 + rank as f32 + 1.0);
@@ -500,6 +525,7 @@ fn merge_scoped_hits(fused: &mut HashMap<String, ScopedHit>, hits: Vec<ScopedHit
             .or_insert(ScopedHit {
                 repo: scoped.repo,
                 root: scoped.root,
+                collection: scoped.collection,
                 hit: HybridHit {
                     chunk: scoped.hit.chunk,
                     score: rrf_score,
@@ -537,6 +563,7 @@ mod tests {
         FleetTarget {
             name: name.to_string(),
             path: path.to_path_buf(),
+            collection_hint: None,
         }
     }
 
@@ -662,6 +689,88 @@ mod tests {
                 .map(|root| root.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["repo-a", "repo-b", "soft", "extra"]
+        );
+    }
+
+    #[test]
+    fn resolve_targets_preserves_collection_hint() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let non_git_repo = dir.path().join("non-git-repo");
+        std::fs::create_dir_all(&non_git_repo).unwrap();
+        let targets = TargetsFile {
+            active_primary: vec![active("active-repo", &repo)],
+            non_git_roots: vec![non_git("non-git-repo", &non_git_repo)],
+        };
+        let resolved = resolve_targets(targets, &[], &[]).unwrap();
+        assert_eq!(resolved.roots.len(), 2);
+        assert_eq!(resolved.roots[0].collection_hint, None);
+        assert_eq!(
+            resolved.roots[1].collection_hint.as_deref(),
+            Some("sindexer")
+        );
+        assert_eq!(collection_for_target(&resolved.roots[1]), "sindexer");
+        assert_ne!(
+            collection_for_target(&resolved.roots[0]),
+            "sindexer",
+            "targets without a hint must derive the collection from the path"
+        );
+    }
+
+    #[test]
+    fn fusion_preserves_backend_ranks_and_is_order_independent() {
+        let dir = tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        let chunk = |id: &str| CodeChunk {
+            id: id.to_string(),
+            content: "pub fn shared() {}".to_string(),
+            file_path: PathBuf::new(),
+            relative_path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 1,
+            language: "rust".to_string(),
+        };
+        let root_search = |name: &str, path: &Path, chunk: CodeChunk| RootSearch {
+            target: target(name, path),
+            vector: RootBackend::Indexed(vec![HybridHit {
+                chunk: chunk.clone(),
+                score: 0.9,
+            }]),
+            lexical: RootBackend::Indexed(vec![HybridHit { chunk, score: 0.8 }]),
+        };
+
+        let fused_forward = fuse_fleet_hits(
+            vec![
+                root_search("repo-a", &repo_a, chunk("a")),
+                root_search("repo-b", &repo_b, chunk("b")),
+            ],
+            &[],
+            10,
+        );
+        let fused_reverse = fuse_fleet_hits(
+            vec![
+                root_search("repo-b", &repo_b, chunk("b")),
+                root_search("repo-a", &repo_a, chunk("a")),
+            ],
+            &[],
+            10,
+        );
+
+        // One hit per backend per root means every hit earns exactly the
+        // rank-1 RRF contribution from both backends.
+        let expected = 2.0 / 61.0;
+        for fused in [&fused_forward, &fused_reverse] {
+            assert_eq!(fused.len(), 2);
+            assert!(fused.iter().all(|hit| hit.score == expected));
+        }
+        // Equal scores must resolve to the same winner regardless of the
+        // targets-file ordering used to reach the fusion stage.
+        assert_eq!(fused_forward[0].repo, fused_reverse[0].repo);
+        assert_eq!(
+            fused_forward[0].relative_path,
+            fused_reverse[0].relative_path
         );
     }
 

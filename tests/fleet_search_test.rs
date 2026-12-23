@@ -1,6 +1,8 @@
 //! End-to-end CLI coverage for `sindexer search --fleet` and the fail-closed
 //! single-repo search path.
 
+#![cfg(feature = "mcp")]
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Output;

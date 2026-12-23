@@ -202,7 +202,10 @@ async fn run_index_codebase(
     let start = Instant::now();
     let mut warnings = Vec::new();
     let embeddings_enabled = state.embedder.is_enabled();
-    let previous_status_before_index = state.manifest_store.load_status(path).ok().flatten();
+    let previous_status_before_index = state
+        .manifest_store
+        .load_status(path)
+        .context("Failed to load index status")?;
 
     {
         let status = state.indexing_status.read().await;
@@ -320,7 +323,10 @@ async fn run_index_codebase(
                 }
 
                 if diff.is_empty() && !full_reindex && !rebuild_lexical {
-                    let previous_status = previous_status_before_index.clone().unwrap_or_default();
+                    let previous_status = match &previous_status_before_index {
+                        Some(status) => status.clone(),
+                        None => IndexStatus::default(),
+                    };
                     let vectors_inserted = if embeddings_enabled {
                         if let Some(count) = completed_vector_count(&previous_status) {
                             count
@@ -763,8 +769,35 @@ async fn run_index_codebase(
         let row_count = match vector_row_count(state, &collection_name).await {
             Ok(row_count) => row_count,
             Err(err) => {
+                // Index mutations are already committed (lexical + vector),
+                // so persist the manifest before surfacing the stats error;
+                // otherwise the next incremental update cannot delete chunks
+                // from files added in this run.
+                let return_err = if let Err(manifest_err) = write_manifest(
+                    state,
+                    path,
+                    ManifestWrite {
+                        collection_name: &collection_name,
+                        index_inputs: &index_inputs,
+                        files: &files,
+                        indexed_relative_paths: &indexed_relative_paths,
+                        cached_fingerprints: cached_fingerprints.take(),
+                        current_chunk_ids_by_path: &current_chunk_ids_by_path,
+                        previous_chunk_ids: &previous_chunk_ids,
+                    },
+                ) {
+                    warn!(
+                        error = %manifest_err,
+                        "Failed to persist the applied index manifest after a vector stats error"
+                    );
+                    anyhow::anyhow!(
+                        "{err:#}; additionally failed to persist the applied index manifest: {manifest_err:#}"
+                    )
+                } else {
+                    err
+                };
                 update_status_failed(state, path).await;
-                return Err(err);
+                return Err(return_err);
             }
         };
         if full_reindex && row_count != vectors_inserted {
@@ -1334,6 +1367,7 @@ mod tests {
     struct MockMilvusState {
         has_collection: bool,
         stats_error: bool,
+        deletes: Vec<serde_json::Value>,
     }
 
     async fn spawn_stateful_mock_milvus_server(
@@ -1352,6 +1386,7 @@ mod tests {
 
                 let request = read_http_request(&mut stream).await.unwrap();
                 let request_line = request.lines().next().unwrap_or_default();
+                let request_body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
 
                 let response_body = if request_line.contains("/v2/vectordb/collections/has") {
                     let has = state.lock().unwrap().has_collection;
@@ -1372,6 +1407,12 @@ mod tests {
                     || request_line.contains("/v2/vectordb/entities/upsert")
                     || request_line.contains("/v2/vectordb/entities/delete")
                 {
+                    if request_line.contains("/v2/vectordb/entities/delete") {
+                        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(request_body)
+                        {
+                            state.lock().unwrap().deletes.push(payload);
+                        }
+                    }
                     json!({ "code": 0 }).to_string()
                 } else {
                     json!({ "code": 404, "message": "not found" }).to_string()
@@ -2474,6 +2515,82 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        embedding.wait().await;
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_stats_error_still_persists_manifest_for_later_recovery() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_lock = set_test_cache_dir_async(cache_dir.path()).await;
+        fs::write(root.join("a.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+
+        let milvus_state = Arc::new(Mutex::new(MockMilvusState::default()));
+        let milvus = spawn_stateful_mock_milvus_server(milvus_state.clone()).await;
+        let embedding = spawn_dynamic_mock_embedding_server().await;
+        let state = make_test_indexer_state(root, &embedding.base_url, &milvus.base_url, 4);
+
+        index_codebase(&state, root, false).await.unwrap();
+        assert!(state
+            .manifest_store
+            .load(root)
+            .unwrap()
+            .unwrap()
+            .files
+            .iter()
+            .all(|file| file.relative_path != "b.rs"));
+
+        fs::write(root.join("b.rs"), "pub fn beta() -> i32 {\n    2\n}\n").unwrap();
+        milvus_state.lock().unwrap().stats_error = true;
+        let err = update_codebase_index(&state, root).await.unwrap_err();
+        assert!(
+            err.to_string().contains("stats backend down"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+
+        // The inserted b.rs chunks are already committed, so the manifest must
+        // record them even though stats failed after the write.
+        let failed_manifest = state.manifest_store.load(root).unwrap().unwrap();
+        let b_file = failed_manifest
+            .files
+            .iter()
+            .find(|file| file.relative_path == "b.rs")
+            .expect("stats-failed run must persist the applied manifest");
+        let b_chunk_ids = b_file.chunk_ids.clone().expect("b.rs chunk ids");
+        assert!(!b_chunk_ids.is_empty());
+
+        fs::remove_file(root.join("b.rs")).unwrap();
+        milvus_state.lock().unwrap().stats_error = false;
+        milvus_state.lock().unwrap().deletes.clear();
+
+        update_codebase_index(&state, root).await.unwrap();
+        let recovered_manifest = state.manifest_store.load(root).unwrap().unwrap();
+        assert!(recovered_manifest
+            .files
+            .iter()
+            .all(|file| file.relative_path != "b.rs"));
+        let expected_deleted = b_chunk_ids
+            .iter()
+            .map(|chunk_id| milvus_id_for_chunk_id(chunk_id))
+            .collect::<BTreeSet<_>>();
+        let recorded_deletes = milvus_state.lock().unwrap().deletes.clone();
+        let deleted_ids = recorded_deletes
+            .iter()
+            .flat_map(|request| {
+                request
+                    .get("ids")
+                    .and_then(|ids| ids.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(deleted_ids, expected_deleted);
+        assert_eq!(state.get_status().await.status, IndexState::Completed);
 
         embedding.wait().await;
         milvus.wait().await;

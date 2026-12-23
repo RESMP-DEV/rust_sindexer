@@ -726,6 +726,22 @@ impl CodebaseTools {
         if should_request_live_rows(&status) {
             let requested_from_idle = status.status == IndexState::Idle;
             let collection = collection_name_from_path(&path);
+            let exists = self
+                .state
+                .vector_store
+                .has_collection(&collection)
+                .await
+                .map_err(|err| {
+                    McpError::internal_error(
+                        format!(
+                            "failed to check collection {collection} for live row count: {err}"
+                        ),
+                        None,
+                    )
+                })?;
+            if !exists {
+                return Ok(Json(status));
+            }
             let stats = self
                 .state
                 .vector_store
@@ -1395,14 +1411,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_indexing_status_surfaces_stats_error() {
         let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([(
-                "/v2/vectordb/collections/get_stats",
-                serde_json::json!({
-                    "code": 500,
-                    "message": "stats backend down"
-                }),
-            )]),
-            1,
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/has",
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({
+                        "code": 500,
+                        "message": "stats backend down"
+                    }),
+                ),
+            ]),
+            2,
         )
         .await;
         let repo_dir = tempdir().unwrap();
@@ -1429,6 +1451,80 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("stats backend down"));
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_missing_collection_is_idle() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({"code": 0, "data": {"has": false}}),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: repo_dir.path().to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Idle);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_indexing_status_surfaces_has_collection_error() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({
+                    "code": 500,
+                    "message": "has backend down"
+                }),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let err = match tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: repo_dir.path().to_string_lossy().into_owned(),
+            }))
+            .await
+        {
+            Ok(_) => panic!("expected has_collection error to surface"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("has backend down"));
         milvus.wait().await;
     }
 
@@ -1577,14 +1673,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_indexing_status_raises_stale_counters_from_live_rows() {
         let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([(
-                "/v2/vectordb/collections/get_stats",
-                serde_json::json!({
-                    "code": 0,
-                    "data": {"rowCount": 48999}
-                }),
-            )]),
-            1,
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/has",
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({
+                        "code": 0,
+                        "data": {"rowCount": 48999}
+                    }),
+                ),
+            ]),
+            2,
         )
         .await;
 
@@ -1632,14 +1734,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_indexing_status_does_not_lower_counters_during_stats_lag() {
         let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([(
-                "/v2/vectordb/collections/get_stats",
-                serde_json::json!({
-                    "code": 0,
-                    "data": {"rowCount": 47999}
-                }),
-            )]),
-            1,
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/has",
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({
+                        "code": 0,
+                        "data": {"rowCount": 47999}
+                    }),
+                ),
+            ]),
+            2,
         )
         .await;
 
@@ -1686,14 +1794,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_indexing_status_preserves_failed_status_when_live_rows_exist() {
         let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([(
-                "/v2/vectordb/collections/get_stats",
-                serde_json::json!({
-                    "code": 0,
-                    "data": {"rowCount": 48999}
-                }),
-            )]),
-            1,
+            HashMap::from([
+                (
+                    "/v2/vectordb/collections/has",
+                    serde_json::json!({"code": 0, "data": {"has": true}}),
+                ),
+                (
+                    "/v2/vectordb/collections/get_stats",
+                    serde_json::json!({
+                        "code": 0,
+                        "data": {"rowCount": 48999}
+                    }),
+                ),
+            ]),
+            2,
         )
         .await;
 
