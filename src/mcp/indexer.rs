@@ -202,10 +202,14 @@ async fn run_index_codebase(
     let start = Instant::now();
     let mut warnings = Vec::new();
     let embeddings_enabled = state.embedder.is_enabled();
-    let previous_status_before_index = state
-        .manifest_store
-        .load_status(path)
-        .context("Failed to load index status")?;
+    let previous_status_before_index = match state.manifest_store.load_status(path) {
+        Ok(status) => status,
+        Err(error) => {
+            let mut status = state.indexing_status.write().await;
+            status.status = IndexState::Failed;
+            return Err(error).context("Failed to load index status");
+        }
+    };
 
     {
         let status = state.indexing_status.read().await;
@@ -1812,6 +1816,24 @@ mod tests {
             .any(|warning| warning.contains("manifest was missing")));
         assert_eq!(state.get_status().await.status, IndexState::Completed);
         assert!(state.manifest_store.load(root).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_update_status_fails_when_persisted_status_is_malformed() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        fs::create_dir_all(root.join(".sindexer")).unwrap();
+        fs::write(root.join(".sindexer/index-status.json"), "{not-json").unwrap();
+
+        let state = make_lexical_indexer_state(root);
+        let error = update_codebase_index(&state, root).await.unwrap_err();
+
+        assert!(error.to_string().contains("Failed to load index status"));
+        assert_eq!(state.get_status().await.status, IndexState::Failed);
+        assert_eq!(
+            fs::read_to_string(root.join(".sindexer/index-status.json")).unwrap(),
+            "{not-json"
+        );
     }
 
     #[tokio::test]

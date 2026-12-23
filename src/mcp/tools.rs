@@ -723,7 +723,7 @@ impl CodebaseTools {
         }
 
         let mut status = self.state.get_status(&path);
-        if should_request_live_rows(&status) {
+        {
             let requested_from_idle = status.status == IndexState::Idle;
             let collection = collection_name_from_path(&path);
             let exists = self
@@ -740,33 +740,40 @@ impl CodebaseTools {
                     )
                 })?;
             if !exists {
+                if status.status != IndexState::Idle {
+                    status = IndexStatus::default();
+                }
                 return Ok(Json(status));
             }
-            let stats = self
-                .state
-                .vector_store
-                .collection_stats(&collection)
-                .await
-                .map_err(|err| {
-                    McpError::internal_error(
-                        format!("failed to read live row count for collection {collection}: {err}"),
-                        None,
-                    )
-                })?;
-            let live_rows = checked_live_row_count(stats.row_count);
-            status = self.state.get_status(&path);
-            if live_rows > 0
-                && can_apply_live_rows(&status, requested_from_idle)
-                && (status.vectors_inserted < live_rows
-                    || status.embeddings_generated < live_rows
-                    || status.total_chunks < live_rows
-                    || status.status == IndexState::Idle)
-            {
-                status.vectors_inserted = status.vectors_inserted.max(live_rows);
-                status.embeddings_generated = status.embeddings_generated.max(live_rows);
-                status.total_chunks = status.total_chunks.max(live_rows);
-                status.status = IndexState::Completed;
-                self.state.set_status(path.clone(), status.clone());
+            if should_request_live_rows(&status) {
+                let stats = self
+                    .state
+                    .vector_store
+                    .collection_stats(&collection)
+                    .await
+                    .map_err(|err| {
+                        McpError::internal_error(
+                            format!(
+                                "failed to read live row count for collection {collection}: {err}"
+                            ),
+                            None,
+                        )
+                    })?;
+                let live_rows = checked_live_row_count(stats.row_count);
+                status = self.state.get_status(&path);
+                if live_rows > 0
+                    && can_apply_live_rows(&status, requested_from_idle)
+                    && (status.vectors_inserted < live_rows
+                        || status.embeddings_generated < live_rows
+                        || status.total_chunks < live_rows
+                        || status.status == IndexState::Idle)
+                {
+                    status.vectors_inserted = status.vectors_inserted.max(live_rows);
+                    status.embeddings_generated = status.embeddings_generated.max(live_rows);
+                    status.total_chunks = status.total_chunks.max(live_rows);
+                    status.status = IndexState::Completed;
+                    self.state.set_status(path.clone(), status.clone());
+                }
             }
         }
         Ok(Json(status))
@@ -954,6 +961,7 @@ mod tests {
     use std::io;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::Mutex;
 
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -967,6 +975,7 @@ mod tests {
     use crate::mcp::state::create_shared_state_with_components;
     use crate::splitter::{CodeSplitter, Config as SplitterConfig};
     use crate::walker::CodeWalker;
+    use serde_json::json;
 
     struct MockHttpServer {
         base_url: String,
@@ -1042,6 +1051,52 @@ mod tests {
                 if served_requests >= max_requests {
                     break;
                 }
+            }
+        });
+
+        MockHttpServer {
+            base_url: format!("http://{addr}"),
+            handle,
+        }
+    }
+
+    async fn spawn_stateful_milvus_status_server() -> MockHttpServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let has_collection = Arc::new(Mutex::new(false));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let accept =
+                    tokio::time::timeout(MOCK_SERVER_IDLE_TIMEOUT, listener.accept()).await;
+                let Ok(Ok((mut stream, _))) = accept else {
+                    break;
+                };
+
+                let request = read_http_request(&mut stream).await.unwrap();
+                let request_line = request.lines().next().unwrap_or_default();
+                let response_body = if request_line.contains("/v2/vectordb/collections/has") {
+                    json!({"code": 0, "data": {"has": *has_collection.lock().unwrap()}})
+                } else if request_line.contains("/v2/vectordb/collections/create") {
+                    *has_collection.lock().unwrap() = true;
+                    json!({"code": 0})
+                } else if request_line.contains("/v2/vectordb/entities/insert")
+                    || request_line.contains("/v2/vectordb/entities/upsert")
+                    || request_line.contains("/v2/vectordb/entities/delete")
+                {
+                    json!({"code": 0})
+                } else if request_line.contains("/v2/vectordb/collections/get_stats") {
+                    json!({"code": 0, "data": {"rowCount": 0}})
+                } else {
+                    json!({"code": 404, "message": "not found"})
+                };
+                let body = response_body.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
 
@@ -1489,6 +1544,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_indexing_status_missing_collection_resets_stale_status() {
+        let milvus = spawn_mock_json_server_map_with_limit(
+            HashMap::from([(
+                "/v2/vectordb/collections/has",
+                serde_json::json!({"code": 0, "data": {"has": false}}),
+            )]),
+            1,
+        )
+        .await;
+        let repo_dir = tempdir().unwrap();
+        let state = create_shared_state_with_components(
+            Config {
+                milvus_url: milvus.base_url.clone(),
+                ..Config::default()
+            },
+            crate::embedding::Embedder::Disabled,
+            crate::vectordb::VectorStore::Milvus(crate::vectordb::MilvusClient::new(
+                &milvus.base_url,
+                None,
+            )),
+        );
+        let path = repo_dir.path().to_path_buf();
+        state.set_status(
+            path.clone(),
+            IndexStatus {
+                total_files: 7,
+                processed_files: 7,
+                total_chunks: 48_999,
+                embeddings_generated: 48_999,
+                vectors_inserted: 48_999,
+                status: IndexState::Completed,
+            },
+        );
+        let tools = CodebaseTools::with_state(state);
+
+        let Json(status) = tools
+            .get_indexing_status(Parameters(GetIndexingStatusParams {
+                path: path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, IndexState::Idle);
+        assert_eq!(status.total_files, 0);
+        assert_eq!(status.processed_files, 0);
+        assert_eq!(status.total_chunks, 0);
+        assert_eq!(status.embeddings_generated, 0);
+        assert_eq!(status.vectors_inserted, 0);
+        milvus.wait().await;
+    }
+
+    #[tokio::test]
     async fn test_get_indexing_status_surfaces_has_collection_error() {
         let milvus = spawn_mock_json_server_map_with_limit(
             HashMap::from([(
@@ -1570,44 +1676,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_index_codebase_updates_shared_status() {
-        let milvus = spawn_mock_json_server_map_with_limit(
-            HashMap::from([
-                (
-                    "/v2/vectordb/collections/has",
-                    serde_json::json!({
-                        "code": 0,
-                        "data": {"has": false}
-                    }),
-                ),
-                (
-                    "/v2/vectordb/collections/create",
-                    serde_json::json!({
-                        "code": 0
-                    }),
-                ),
-                (
-                    "/v2/vectordb/entities/insert",
-                    serde_json::json!({
-                        "code": 0
-                    }),
-                ),
-                (
-                    "/v2/vectordb/entities/delete",
-                    serde_json::json!({
-                        "code": 0
-                    }),
-                ),
-                (
-                    "/v2/vectordb/collections/get_stats",
-                    serde_json::json!({
-                        "code": 0,
-                        "data": {"rowCount": 0}
-                    }),
-                ),
-            ]),
-            9,
-        )
-        .await;
+        let milvus = spawn_stateful_milvus_status_server().await;
         let embedding = spawn_mock_embedding_server(serde_json::json!({
             "data": [{"embedding": [0.1, 0.2, 0.3]}],
             "model": "test",
