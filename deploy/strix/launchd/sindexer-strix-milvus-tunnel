@@ -7,8 +7,11 @@ set -euo pipefail
 exec /usr/bin/ssh -4 -NT \
 	-o BatchMode=yes \
 	-o ExitOnForwardFailure=yes \
-	-o ServerAliveInterval=15 \
+	-o ServerAliveInterval=5 \
 	-o ServerAliveCountMax=3 \
+	-o ConnectTimeout=8 \
+	-o ConnectionAttempts=1 \
+	-o TCPKeepAlive=yes \
 	-o ControlMaster=no \
 	-o ControlPath=none \
 	-o ControlPersist=no \
